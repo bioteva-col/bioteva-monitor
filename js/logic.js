@@ -95,6 +95,7 @@
     darkLevel: 30,     // brillo medio de la pantalla del sensor (0–255) por debajo del cual «no hay luz»
     storeEverySec: 60, // lectura continua: guarda una lectura por minuto si nada cambia
     chartStepMin: 5,   // gráficas: un punto cada 5 min
+    autoExposure: true, // ajusta exposición/brillo de la cámara si la pantalla se ve muy oscura o quemada
   };
 
   var NUMERIC_RULES = {

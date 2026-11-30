@@ -1705,6 +1705,56 @@
    * expected: { key: texto } (solo los que se escribieron). La inclinación es común a todos.
    * @returns { fields, slantDeg, result: { key: { text, confidence, ok } } }
    */
+  /** Aplica a la plantilla de campos un ajuste común: desplazamiento (dx, dy) y escala s alrededor del centro. */
+  function layoutApply(template, adj, keepFrom) {
+    adj = adj || { dx: 0, dy: 0, s: 1 };
+    var out = {};
+    Object.keys(template).forEach(function (k) {
+      var t = template[k], s = adj.s || 1;
+      var cx = 0.5 + (t.x + t.w / 2 - 0.5) * s + (adj.dx || 0), cy = 0.5 + (t.y + t.h / 2 - 0.5) * s + (adj.dy || 0);
+      out[k] = Object.assign({}, t, { x: cx - (t.w * s) / 2, y: cy - (t.h * s) / 2, w: t.w * s, h: t.h * s }, keepFrom && keepFrom[k] ? { enabled: keepFrom[k].enabled } : {});
+    });
+    return out;
+  }
+  /**
+   * «Ajustar a lo que ves» con la plantilla fija: busca UN desplazamiento, escala e inclinación de dígitos
+   * comunes a todos los cuadros que hacen que la app lea lo que la persona escribió. Los cuadros nunca se
+   * separan entre sí (el HTC-2 siempre tiene IN, OUT, humedad y hora en el mismo lugar de la pantalla).
+   */
+  function fitLayout(frame, quad, template, expected, opts) {
+    opts = opts || {};
+    var lcd = prepareLcd(frame, quad, 480), W = lcd.size.w, H = lcd.size.h;
+    var keys = Object.keys(expected).filter(function (k) { return template[k] && expected[k] != null && expected[k] !== ""; });
+    var norm = function (k, t) { t = String(t || "").replace(",", "."); return k === "time" ? t.replace(/^0(\d:)/, "$1") : t; };
+    var score = function (adj, slant) {
+      var fs = layoutApply(template, adj), sc = 0, res = {};
+      keys.forEach(function (k) {
+        var f = fs[k];
+        var r = decodeField(lcd.img, { x: f.x * W, y: f.y * H, w: f.w * W, h: f.h * H }, { digits: f.digits, decimals: f.decimals, slantDeg: slant, lightSegments: opts.lightSegments, format: k === "time" ? "time" : "number", learn: opts.learnFor ? opts.learnFor(k) : null });
+        var ok = norm(k, r.text) === norm(k, expected[k]);
+        res[k] = { text: r.text, confidence: r.confidence, ok: ok };
+        sc += ok ? 100 + r.confidence : r.confidence * 0.2;
+      });
+      return { sc: sc, res: res };
+    };
+    var best = null;
+    [0, 4, 8, 12].forEach(function (sl) { var v = score({ dx: 0, dy: 0, s: 1 }, sl); if (!best || v.sc > best.v.sc) best = { adj: { dx: 0, dy: 0, s: 1 }, sl: sl, v: v }; });
+    var grid = function (c, step, n, scales) {
+      for (var i = -n; i <= n; i++) for (var j = -n; j <= n; j++) scales.forEach(function (s) {
+        var adj = { dx: c.dx + i * step, dy: c.dy + j * step, s: s };
+        var v = score(adj, best.sl);
+        if (v.sc > best.v.sc + 0.01) best = { adj: adj, sl: best.sl, v: v };
+      });
+    };
+    grid({ dx: 0, dy: 0 }, 0.02, 4, [0.92, 1, 1.08]);
+    var c1 = best.adj;
+    grid(c1, 0.008, 2, [c1.s * 0.97, c1.s, c1.s * 1.03]);
+    [best.sl - 2, best.sl + 2].forEach(function (sl) { if (sl < -2 || sl > 16) return; var v = score(best.adj, sl); if (v.sc > best.v.sc + 0.01) best = { adj: best.adj, sl: sl, v: v }; });
+    var round = function (x) { return Math.round(x * 1000) / 1000; };
+    var adj = { dx: round(best.adj.dx), dy: round(best.adj.dy), s: round(best.adj.s) };
+    return { adj: adj, fields: layoutApply(template, adj), slantDeg: best.sl, result: best.v.res };
+  }
+
   function fitToExample(frame, quad, fields, expected, opts) {
     opts = opts || {};
     var lcd = prepareLcd(frame, quad, 480), img = lcd.img, W = img.w, H = img.h;
@@ -2158,6 +2208,43 @@
     return q.map(function (p) { return { x: c.x + (p.x - c.x) * k, y: c.y + (p.y - c.y) * k }; });
   }
 
+  /** Curva de brillo: g < 1 aclara las sombras (poca luz), g > 1 oscurece (mucha luz / reflejos). */
+  function gammaImg(img, g) {
+    var lut = new Uint8ClampedArray(256), out = gray(img.w, img.h);
+    for (var i = 0; i < 256; i++) lut[i] = Math.round(255 * Math.pow(i / 255, g));
+    for (var j = 0; j < img.d.length; j++) out.d[j] = lut[Math.round(img.d[j])];
+    return out;
+  }
+  /**
+   * Contraste LOCAL: a cada punto se le resta el promedio de su vecindad (radio r). Corrige la luz
+   * despareja (una linterna que ilumina un lado, sombras, reflejos parciales) y deja los segmentos
+   * con el mismo contraste en toda la pantalla.
+   */
+  function localContrast(img, r) {
+    var W = img.w, H = img.h, I = new Float64Array((W + 1) * (H + 1)), out = gray(W, H), y, x;
+    for (y = 0; y < H; y++) { var row = 0; for (x = 0; x < W; x++) { row += img.d[y * W + x]; I[(y + 1) * (W + 1) + x + 1] = I[y * (W + 1) + x + 1] + row; } }
+    var vals = new Float32Array(W * H), lo = Infinity, hi = -Infinity;
+    for (y = 0; y < H; y++) for (x = 0; x < W; x++) {
+      var x0 = Math.max(0, x - r), x1 = Math.min(W, x + r + 1), y0 = Math.max(0, y - r), y1 = Math.min(H, y + r + 1);
+      var m = (I[y1 * (W + 1) + x1] - I[y0 * (W + 1) + x1] - I[y1 * (W + 1) + x0] + I[y0 * (W + 1) + x0]) / ((x1 - x0) * (y1 - y0));
+      var v = img.d[y * W + x] - m; vals[y * W + x] = v; if (v < lo) lo = v; if (v > hi) hi = v;
+    }
+    var k = hi > lo ? 255 / (hi - lo) : 1;
+    for (var i2 = 0; i2 < vals.length; i2++) out.d[i2] = (vals[i2] - lo) * k;
+    return out;
+  }
+  /** Versiones de la pantalla para reintentar los campos dudosos: [nombre, imagen preprocesada, segmentos claros]. */
+  function lightVariants(lcd, lightSegments) {
+    var raw = lcd.raw, r = Math.max(6, Math.round(Math.min(raw.w, raw.h) / 10));
+    var prep = function (im) { return normalize(boxBlur3(im), 0.01, 0.99); };
+    return [
+      ["contraste local", prep(localContrast(raw, r)), !!lightSegments],
+      ["más clara", prep(gammaImg(raw, 0.5)), !!lightSegments],
+      ["más oscura", prep(gammaImg(raw, 1.8)), !!lightSegments],
+      ["invertida", lcd.img, !lightSegments],
+    ];
+  }
+
   /** Gira un cuadrilátero alrededor de su centro (grados, sentido horario en la imagen). */
   function rotateQuad(q, deg) {
     var c = quadCenter(q), a = (deg * Math.PI) / 180, co = Math.cos(a), si = Math.sin(a);
@@ -2185,17 +2272,17 @@
     opts = opts || {};
     var keys = Object.keys(fields).filter(function (k) { return fields[k] && fields[k].enabled !== false; });
     var fmtOf = function (k) { return k === "time" ? "time" : "number"; };
-    var readAt = function (q, slant, only) {
+    var readAt = function (q, slant, only, imgOverride, lightOverride) {
       var lcd = prepareLcd(frame, q, opts.width || 480), W = lcd.size.w, H = lcd.size.h, res = {};
       (only || keys).forEach(function (k) {
         var f = fields[k];
-        res[k] = decodeField(lcd.img, { x: f.x * W, y: f.y * H, w: f.w * W, h: f.h * H }, { digits: f.digits, decimals: f.decimals, slantDeg: slant, lightSegments: opts.lightSegments, format: fmtOf(k), learn: opts.learnFor ? opts.learnFor(k) : null });
+        res[k] = decodeField(imgOverride || lcd.img, { x: f.x * W, y: f.y * H, w: f.w * W, h: f.h * H }, { digits: f.digits, decimals: f.decimals, slantDeg: slant, lightSegments: lightOverride == null ? opts.lightSegments : lightOverride, format: fmtOf(k), learn: opts.learnFor ? opts.learnFor(k) : null });
       });
       return { lcd: lcd, res: res };
     };
     var slant0 = opts.slantDeg || 0, minConf = opts.minConf == null ? 60 : opts.minConf;
     var base = readAt(quad, slant0);
-    var out = { lcd: base.lcd, results: Object.assign({}, base.res), angle: {}, tried: 1 };
+    var out = { lcd: base.lcd, results: Object.assign({}, base.res), angle: {}, variant: {}, tried: 1 };
     var weak = function () {
       return keys.filter(function (k) { var r = out.results[k]; return !base.res[k].blank && (!fieldOk(r, k, fields[k]) || r.confidence < minConf); });
     };
@@ -2228,6 +2315,20 @@
         if (fieldOk(r, k, fields[k]) && (!fieldOk(cur, k, fields[k]) || r.confidence > cur.confidence + 5)) { out.results[k] = r; out.angle[k] = best.a; }
       });
     });
+    // 3) Luz: los que siguen dudosos se releen con la imagen corregida (contraste local, más clara,
+    //    más oscura, invertida) y se queda la versión que lee con más confianza y forma posible.
+    if (opts.light !== false && weak().length) {
+      var lcdB = prepareLcd(frame, q1, opts.width || 480), sl1 = slant0;
+      lightVariants(lcdB, opts.lightSegments).forEach(function (vr) {
+        var w = weak();
+        if (!w.length) return;
+        var v = readAt(q1, sl1, w, vr[1], vr[2]); out.tried++;
+        w.forEach(function (k) {
+          var r = v.res[k], cur = out.results[k];
+          if (fieldOk(r, k, fields[k]) && (!fieldOk(cur, k, fields[k]) || r.confidence > cur.confidence + 5)) { out.results[k] = r; out.angle[k] = best.a; out.variant[k] = vr[0]; }
+        });
+      });
+    }
     return out;
   }
 
@@ -2552,6 +2653,10 @@
     b64ToThumb: b64ToThumb,
     decodeField: decodeField,
     readLcd: readLcd,
+    layoutApply: layoutApply,
+    fitLayout: fitLayout,
+    localContrast: localContrast,
+    gammaImg: gammaImg,
     makeKnn: makeKnn,
     ruleChar: ruleChar,
     learnAccuracy: learnAccuracy,
@@ -2693,6 +2798,7 @@
     darkLevel: 30,     // brillo medio de la pantalla del sensor (0–255) por debajo del cual «no hay luz»
     storeEverySec: 60, // lectura continua: guarda una lectura por minuto si nada cambia
     chartStepMin: 5,   // gráficas: un punto cada 5 min
+    autoExposure: true, // ajusta exposición/brillo de la cámara si la pantalla se ve muy oscura o quemada
   };
 
   var NUMERIC_RULES = {
@@ -5324,7 +5430,7 @@
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
   }
   // Versión de la app (cámbiala junto con VERSION de sw.js al publicar).
-  const APP_VERSION = "v24", APP_DATE = "26-nov-2026";
+  const APP_VERSION = "v25", APP_DATE = "30-nov-2026";
   const BACKUP_URL = "http://127.0.0.1:4479/api/backup";
   const u8ToB64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
   /**
@@ -5343,6 +5449,7 @@
     try { const y = L.dayKey(now - DAY); files.push({ name: "bioteva-monitor_" + y + "_reporte.html", text: await buildDayReportHtml(y) }); } catch (e) { /* sin reporte */ }
     try { files.push({ name: base + ".xlsx", base64: u8ToB64(new Uint8Array(await buildWorkbook(rs, es, App.sensors, App.settings, from, now))) }); } catch (e) { /* sin Excel: queda el JSON */ }
     files.push({ name: "bioteva-monitor_" + stamp() + "_problemas.html", text: await buildProblemsHtml(7) });
+    try { files.push({ name: "bioteva-monitor_" + stamp() + "_diagnostico.json", text: JSON.stringify(await buildDiagnostics()) }); } catch (e) { /* opcional */ }
     let folderName = null, folderErr = null;
     try { folderName = await writeToSaveDir(files); } catch (e) { folderErr = e.message; }
     if (folderName) {
@@ -5437,6 +5544,39 @@
         "<dt>Sensor no visible</dt><dd>La imagen no se parece a la de la calibración (sensor o cámara movidos, algo tapando, oscuridad).</dd>" +
         "<dt>Promedio, mínimo, máximo, desviación</dt><dd>Calculados solo con lecturas confiables. La desviación indica cuánto varió la temperatura alrededor del promedio.</dd>" +
       "</dl><footer>La app no inventa límites para los grillos ni afirma causas: los límites los define la persona y los hallazgos describen lo medido.</footer></main></body></html>";
+  }
+
+  /**
+   * Paquete de diagnóstico (.json) para analizar fallas en otro computador: versión, configuración,
+   * calibración, bitácora de cierres/pausas con la causa de Windows, problemas, análisis de 3 días,
+   * eventos, lecturas recientes, aprendizaje y recortes de la pantalla del sensor (dudosos y buenos).
+   * No incluye contraseñas ni tokens.
+   */
+  async function buildDiagnostics() {
+    const now = Date.now(), S = App.settings;
+    let power = null;
+    try { power = window.MonThermalUI && window.MonThermalUI.api ? await window.MonThermalUI.api("GET", "/api/power") : null; } catch (e) { power = { error: e.message }; }
+    const days = [2, 1, 0].map((d) => L.dayKey(now - d * DAY));
+    const analysis = {};
+    for (const k of days) { const b = L.dayBounds(k); const rs = (await App.store.readingsRange(b.from, b.to)).filter((r) => r.source !== "simulation"); analysis[k] = L.analyzePeriod(rs, App.sensors, S, b.from, b.to).map((a) => ({ sensor: a.sensorName, total: a.total, reliablePct: a.reliablePct, byStatus: a.byStatus, gaps: a.gaps, findings: a.findings.map((f) => f.text), hours: a.hours.map((h) => [h.h, h.n, h.reliable, h.dark, h.notSeen, h.uncertain]) })); }
+    const evs = await App.store.eventsRange(now - 7 * DAY, now), evCount = {};
+    evs.forEach((e) => { const k = e.type + "|" + (e.sensorId || ""); evCount[k] = (evCount[k] || 0) + 1; });
+    const recent = (await App.store.readingsRange(now - 6 * HOUR, now)).slice(-400).map((r) => ({ ts: r.ts, s: r.sensorId, st: r.status, raw: r.rawText, conf: r.confidence, in: r.tempIn, out: r.tempOut, hr: r.humidity, cond: r.condition }));
+    const sensors = App.sensors.map((s) => ({ id: s.id, name: s.name, enabled: s.enabled, controlTemp: s.controlTemp, tempMin: s.tempMin, tempMax: s.tempMax, humMin: s.humMin, humMax: s.humMax, limitsDefault: s.limitsDefault,
+      calibration: { quad: s.calibration.quad, fields: s.calibration.fields, slantDeg: s.calibration.slantDeg, lightSegments: s.calibration.lightSegments, fixedLayout: s.calibration.fixedLayout, layoutAdj: s.calibration.layoutAdj, anchor: s.calibration.anchor, tracking: !!(s.calibration.track && s.calibration.track.tpl) } }));
+    const learnStats = App.sensors.map((s) => { const m = App.learn.samples.filter((x) => x.s === s.id); return { sensor: s.name, samples: m.length, typed: m.filter((x) => x.w >= 3).length, accuracy: m.length >= 20 ? Seg.learnAccuracy(m, 300) : null }; });
+    const cam = App.cam.streams[0], track = cam && cam.stream.getVideoTracks()[0];
+    return { kind: "bioteva-diagnostico", version: APP_VERSION, generatedAt: now, generatedLocal: L.fmtDateTime(now), userAgent: navigator.userAgent, extension: !!App.isExtension, running: !!App.running,
+      camera: { status: App.cam.status, error: App.cam.error, label: cam ? cam.label : null, settings: track && track.getSettings ? track.getSettings() : null, capabilities: track && track.getCapabilities ? Object.keys(track.getCapabilities()) : null, permission: await camPermission() },
+      settings: S, sensors, lifecycle: (App.lifecycle || []).slice(-120), problems: (App.problems || []).slice(-150), power, analysis, events7d: evCount, recentReadings: recent, learning: { stats: learnStats, samples: App.learn.samples.slice(-1500) }, lcdSamples: App.lcdSamples };
+  }
+  async function diagnosticsText(d) {
+    const lines = ["BioTeva Monitor " + d.version + " · diagnóstico " + d.generatedLocal, "Cámara: " + d.camera.status + (d.camera.error ? " (" + d.camera.error + ")" : "") + " · permiso " + d.camera.permission];
+    (d.power && d.power.warnings || []).forEach((w) => lines.push("⚠ " + w));
+    (d.lifecycle || []).filter((x) => x.kind !== "inicio").slice(-8).forEach((x) => lines.push("• " + x.text));
+    if (d.power && d.power.events) d.power.events.slice(0, 10).forEach((e) => lines.push("  Windows " + L.fmtDateTime(e.ts) + ": " + e.what));
+    Object.keys(d.analysis).forEach((k) => d.analysis[k].forEach((a) => lines.push(k + " " + a.sensor + ": " + a.total + " lecturas, " + (a.reliablePct == null ? 0 : Math.round(a.reliablePct)) + " % confiables")));
+    return lines.join("\n");
   }
 
   const PROBLEM_ACTIONS = {
@@ -5823,6 +5963,76 @@
     };
   }
 
+  // ─────────────────────────── lo que ve la cámara ───────────────────────────
+  App.lastLcd = {};
+  App.lcdSamples = [];
+  /** Guarda la última vista enderezada de cada pantalla y, para el diagnóstico, algunas de lecturas dudosas. */
+  function rememberLcd(sensor, a) {
+    const texts = {};
+    Object.keys(a.details || {}).forEach((k) => (texts[k] = (a.details[k] || {}).text || ""));
+    App.lastLcd[sensor.id] = { raw: a.raw, fields: sensor.calibration.fields, texts, ts: Date.now(), brightness: a.capture.brightness };
+    const doubt = ["tempIn", "tempOut", "humidity"].some((k) => !(a.capture.fields[k] && a.capture.fields[k].confidence >= 70));
+    const last = App.lcdSamples.filter((x) => x.sensorId === sensor.id && x.doubt === doubt).pop();
+    if (!last || Date.now() - last.ts > (doubt ? 20 : 120) * 60000) {
+      try {
+        App.lcdSamples.push({ ts: Date.now(), sensorId: sensor.id, doubt, brightness: a.capture.brightness, texts, img: lcdDataUrl(a.raw, 240, sensor.calibration.fields) });
+        if (App.lcdSamples.length > 24) App.lcdSamples.shift();
+      } catch (e) { /* opcional */ }
+    }
+  }
+  /** Dibuja una imagen gris en un canvas (con los cuadros de lectura encima). */
+  function drawGray(canvas, img, fields) {
+    const W = canvas.width, H = Math.round((img.h / img.w) * W);
+    canvas.height = H;
+    const ctx = canvas.getContext("2d"), id = ctx.createImageData(W, H);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const v = img.d[Math.floor((y * img.h) / H) * img.w + Math.floor((x * img.w) / W)], o = (y * W + x) * 4;
+      id.data[o] = id.data[o + 1] = id.data[o + 2] = v; id.data[o + 3] = 255;
+    }
+    ctx.putImageData(id, 0, 0);
+    if (fields) {
+      ctx.lineWidth = 2; ctx.font = "11px system-ui";
+      Object.keys(fields).forEach((k) => {
+        const f = fields[k];
+        if (!f || !f.enabled) return;
+        ctx.strokeStyle = k === "tempOut" ? "#2E7D32" : k === "tempIn" ? "#1565C0" : k === "humidity" ? "#B26A00" : "#6B5B4C";
+        ctx.strokeRect(f.x * W, f.y * H, f.w * W, f.h * H);
+        ctx.fillStyle = ctx.strokeStyle;
+        ctx.fillText(({ tempIn: "IN", tempOut: "OUT", humidity: "HR", time: "hora" })[k], f.x * W + 2, Math.max(10, f.y * H - 2));
+      });
+    }
+  }
+  function lcdDataUrl(img, width, fields) {
+    const c = document.createElement("canvas"); c.width = width;
+    drawGray(c, img, fields);
+    return c.toDataURL("image/jpeg", 0.8);
+  }
+  function paintLcdViews(host) {
+    $$("canvas[data-lcd]", host).forEach((cv) => { const l = App.lastLcd[cv.dataset.lcd]; if (l && l.raw) drawGray(cv, l.raw, l.fields); });
+  }
+
+  // ─────────────────────────── plantilla fija de cuadros ───────────────────────────
+  // El HTC-2 siempre tiene IN, OUT, humedad y hora en el mismo lugar de su pantalla: con la plantilla
+  // fija, la persona solo ubica la PANTALLA y los 4 cuadros se mueven juntos (un desplazamiento y una
+  // escala comunes, cal.layoutAdj). «Ajuste fino por cuadro» queda como opción avanzada.
+  /** Plantilla de un sensor: su propia distribución de cuadros (la que ya se calibró) o la estándar del HTC-2. */
+  const layoutTemplate = (cal) => (cal && cal.layoutBase ? cal.layoutBase : L.HTC2_FIELDS());
+  function applyLayout(cal) {
+    if (!cal || !cal.fixedLayout) return cal;
+    cal.fields = Seg.layoutApply(layoutTemplate(cal), cal.layoutAdj || { dx: 0, dy: 0, s: 1 }, cal.fields);
+    return cal;
+  }
+  /** Ajuste común que mejor aproxima unos cuadros sueltos a la plantilla (para migrar calibraciones viejas). */
+  function adjFromFields(fields) {
+    const t = layoutTemplate(), keys = ["tempIn", "tempOut", "humidity"].filter((k) => fields[k] && t[k]);
+    if (!keys.length) return { dx: 0, dy: 0, s: 1 };
+    const s = keys.reduce((a, k) => a + fields[k].w / t[k].w, 0) / keys.length;
+    const dx = keys.reduce((a, k) => a + (fields[k].x + fields[k].w / 2 - (0.5 + (t[k].x + t[k].w / 2 - 0.5) * s)), 0) / keys.length;
+    const dy = keys.reduce((a, k) => a + (fields[k].y + fields[k].h / 2 - (0.5 + (t[k].y + t[k].h / 2 - 0.5) * s)), 0) / keys.length;
+    const r = (x) => Math.round(x * 1000) / 1000;
+    return { dx: r(Math.max(-0.2, Math.min(0.2, dx))), dy: r(Math.max(-0.2, Math.min(0.2, dy))), s: r(Math.max(0.7, Math.min(1.3, s))) };
+  }
+
   // ─────────────────────────── aprendizaje de dígitos ───────────────────────────
   //
   // Base de datos local (IndexedDB, clave «digitLearn»): cada muestra es un dígito de un sensor con sus
@@ -5840,6 +6050,24 @@
     App.learn.knn = {};
     clearTimeout(App.learn.saveT);
     App.learn.saveT = setTimeout(() => App.store.setKV("digitLearn", { v: 1, samples: App.learn.samples }).catch(() => {}), 3000);
+    clearTimeout(App.learn.diskT);
+    App.learn.diskT = setTimeout(saveLearnToDisk, 60000); // copia en el computador (como mucho cada minuto)
+  }
+  /** Copia la base de aprendizaje a la carpeta elegida y al servicio local: es la «memoria» de la app. */
+  async function saveLearnToDisk() {
+    const text = JSON.stringify({ kind: "digitLearn", v: 1, savedAt: Date.now(), samples: App.learn.samples });
+    try { const d = await getSaveDir(); if (d.handle && d.perm === "granted") { const fh = await d.handle.getFileHandle("bioteva-monitor_aprendizaje.json", { create: true }); const w = await fh.createWritable(); await w.write(text); await w.close(); } } catch (e) { logProblem("aprendizaje", "No se guardó el aprendizaje en la carpeta: " + e.message); }
+    try { if (window.MonThermalUI && window.MonThermalUI.api) await window.MonThermalUI.api("PUT", "/api/learn", { samples: App.learn.samples }); } catch (e) { /* sin servicio local */ }
+  }
+  /** Al arrancar: si en este navegador hay poco aprendido, lo recupera del computador y lo une. */
+  async function restoreLearnFromDisk() {
+    let got = [];
+    try { const d = await getSaveDir(); if (d.handle && d.perm === "granted") { const fh = await d.handle.getFileHandle("bioteva-monitor_aprendizaje.json"); const j = JSON.parse(await (await fh.getFile()).text()); if (Array.isArray(j.samples)) got = got.concat(j.samples); } } catch (e) { /* sin archivo */ }
+    try { if (window.MonThermalUI && window.MonThermalUI.api) { const j = await window.MonThermalUI.api("GET", "/api/learn"); if (j && Array.isArray(j.samples)) got = got.concat(j.samples); } } catch (e) { /* sin servicio */ }
+    if (!got.length) return;
+    const seen = new Set(App.learn.samples.map((x) => x.s + "|" + x.ts + "|" + x.ch));
+    const add = got.filter((x) => x && Array.isArray(x.x) && typeof x.ch === "string" && !seen.has(x.s + "|" + x.ts + "|" + x.ch));
+    if (add.length) { App.learn.samples = App.learn.samples.concat(add).sort((a, b) => a.ts - b.ts).slice(-LEARN_MAX); App.learn.knn = {}; await App.store.setKV("digitLearn", { v: 1, samples: App.learn.samples }); toast("Se recuperaron " + add.length + " dígitos aprendidos guardados en el computador."); }
   }
   /** Clasificador del sensor (se reconstruye cuando cambian las muestras). */
   function learnerFor(sensorId) {
@@ -6091,6 +6319,8 @@
         else {
           const ex = extra.get(sensor.id);
           let a0 = analyzeSensor(sensor, fr.gray, null, true);
+          autoExposure(a0.capture.brightness);
+          rememberLcd(sensor, a0);
           const moved = realign(sensor, fr.gray, a0.capture);
           if (moved) a0 = moved;
           const more = ex.map((f) => analyzeSensor(sensor, f.gray, null, false).capture);
@@ -6225,6 +6455,41 @@
     if (!App.ticker) return new Promise((r) => setTimeout(r, ms));
     return new Promise((r) => { const id = ++sleepSeq; App.sleeps[id] = r; App.ticker.postMessage({ sleep: id, ms }); });
   }
+  /**
+   * Bitácora de funcionamiento: cuándo se abrió la app, cuándo se cerró bien, cierres inesperados y
+   * pausas (el computador se suspendió o Chrome congeló la app). Con el servicio local se cruza con los
+   * eventos de energía de Windows para decir la CAUSA.
+   */
+  async function lifecycleStart() {
+    let prev = null;
+    try { prev = JSON.parse(localStorage.getItem("bt-session") || "null"); } catch (e) { prev = null; }
+    const now = Date.now();
+    App.lifecycle = (await App.store.getKV("lifecycle")) || [];
+    if (prev && !prev.closed && prev.alive) {
+      App.lifecycle.push({ ts: prev.alive, until: now, kind: "cierre inesperado", text: "La app se cerró sin aviso a las " + L.fmtDateTime(prev.alive) + " (se reabrió " + L.fmtDateTime(now) + "): apagado, corte de energía, suspensión larga, cierre forzado de Chrome o fallo." });
+      logProblem("cierre", "Cierre inesperado de la app entre " + L.fmtDateTime(prev.alive) + " y " + L.fmtDateTime(now));
+    } else if (prev && prev.closed) App.lifecycle.push({ ts: prev.closed, until: now, kind: "cerrada", text: "La app se cerró normalmente a las " + L.fmtDateTime(prev.closed) + " (alguien cerró la ventana o Chrome) y se reabrió " + L.fmtDateTime(now) + "." });
+    App.lifecycle.push({ ts: now, kind: "inicio", text: "App abierta (" + APP_VERSION + ")" });
+    App.lifecycle = App.lifecycle.slice(-300);
+    App.store.setKV("lifecycle", App.lifecycle).catch(() => {});
+    App.session = { start: now, alive: now, closed: null };
+    const beat = () => { try { App.session.alive = Date.now(); localStorage.setItem("bt-session", JSON.stringify(App.session)); } catch (e) { /* sin localStorage */ } };
+    beat(); setInterval(beat, 15000);
+    window.addEventListener("pagehide", () => { try { App.session.closed = Date.now(); localStorage.setItem("bt-session", JSON.stringify(App.session)); } catch (e) { /* opcional */ } });
+  }
+  /** Pausas: si entre dos «tics» del reloj pasó más de 90 s, el equipo estuvo suspendido o la app congelada. */
+  function lifecycleTick() {
+    const now = Date.now(), last = App.lastTickAt || now;
+    App.lastTickAt = now;
+    if (now - last > 90000 && App.lifecycle) {
+      const txt = "Pausa de " + Math.round((now - last) / 60000) + " min (" + L.fmtDateTime(last) + " → " + L.fmtDateTime(now) + "): el computador se suspendió, la pantalla en «espera moderna» congeló Chrome, o el equipo estuvo sin energía.";
+      App.lifecycle.push({ ts: last, until: now, kind: "pausa", text: txt });
+      App.lifecycle = App.lifecycle.slice(-300);
+      App.store.setKV("lifecycle", App.lifecycle).catch(() => {});
+      logProblem("pausa", txt);
+    }
+  }
+
   /** Problemas de la app (errores de programa, cámara, guardado): quedan para el «Resumen de problemas». */
   function logProblem(kind, message) {
     App.problems = App.problems || [];
@@ -6278,6 +6543,7 @@
   }
 
   function tick() {
+    lifecycleTick();
     if (window.MonThermalUI) window.MonThermalUI.poll(false);
     // Si la cámara se desconectó o falló, reintentar sola cada 30 s mientras el monitoreo siga en curso.
     if (App.running && App.settings.frameSource === "camera" && (App.cam.status === "error" || App.cam.status === "off") &&
@@ -6533,6 +6799,7 @@
         '<div class="duo"><div class="kv"><span>Humedad (la mide el aparato, lado IN)</span>' + kvv(noData ? {} : h, "%", 0, outOf(h.v, s.humMin, s.humMax)) + '<span class="s">' + esc(humLim) + "</span></div>" +
         '<div class="kv"><span>Diferencia OUT − IN</span>' + (diff == null ? '<span class="v md">– –</span>' : '<span class="v md">' + (diff > 0 ? "+" : diff < 0 ? "−" : "") + fmt(Math.abs(diff)) + " °C</span>") + '<span class="s">' + (diff == null ? "falta una lectura" : diff > 0.05 ? "OUT (sonda) más caliente que IN (aparato)" : diff < -0.05 ? "OUT (sonda) más fría que IN (aparato)" : "OUT e IN iguales") + "</span></div></div>" +
         lampLine(thermalBoxFor(s.id)) +
+      '<figure class="lcd-view"><canvas data-lcd="' + esc(s.id) + '" width="300" height="120" aria-label="Lo que ve la cámara de ' + esc(s.name) + '"></canvas><figcaption>Lo que ve la cámara · ' + esc(s.name) + (App.lastLcd[s.id] ? " · lee IN " + esc(App.lastLcd[s.id].texts.tempIn || "–") + " · OUT " + esc(App.lastLcd[s.id].texts.tempOut || "–") + " · HR " + esc(App.lastLcd[s.id].texts.humidity || "–") : " · aún sin imagen") + "</figcaption></figure>" +
       "</div>" +
       '<button class="box-foot" type="button" data-caja="' + esc(s.id) + '">Ver gráfica de hoy <span aria-hidden="true">→</span></button>' +
     "</article>";
@@ -6676,6 +6943,7 @@
 
     renderCamPicker();
     bindPending(host);
+    paintLcdViews(host);
     const cs = $("#chartStep", host);
     if (cs) cs.addEventListener("change", async () => { await saveSettings({ chartStepMin: Number(cs.value) }); renderDashboard(); });
     requestAnimationFrame(() => { host.style.minHeight = ""; if (Math.abs(window.scrollY - keepY) > 2) window.scrollTo(0, keepY); });
@@ -6808,6 +7076,26 @@
     if (t.sharpness != null && caps.sharpness) adv.sharpness = t.sharpness;
     if (Object.keys(adv).length) { try { await track.applyConstraints({ advanced: [adv] }); } catch (e) { logProblem("cámara", "No se pudo aplicar enfoque/zoom: " + e.message); } }
   }
+  /**
+   * Exposición automática: si la pantalla del sensor se ve muy oscura (noche) o quemada (mucha luz),
+   * sube o baja la compensación de exposición / brillo de la cámara, de a un paso por ciclo (solo si la
+   * cámara lo permite). Así la imagen se acerca sola al rango donde se leen bien los dígitos.
+   */
+  async function autoExposure(brightness) {
+    if (!App.settings.autoExposure || brightness == null) return;
+    const e = App.cam.streams[0], track = e && e.stream.getVideoTracks()[0];
+    if (!track || !track.getCapabilities || Date.now() - (App.lastExpAt || 0) < 20000) return;
+    const caps = track.getCapabilities(), cur = track.getSettings();
+    const dir = brightness < 70 ? 1 : brightness > 205 ? -1 : 0;
+    if (!dir) return;
+    const key = caps.exposureCompensation ? "exposureCompensation" : caps.brightness ? "brightness" : null;
+    if (!key) return;
+    const c = caps[key], step = c.step || (c.max - c.min) / 20, v = Math.max(c.min, Math.min(c.max, (cur[key] != null ? cur[key] : (c.min + c.max) / 2) + dir * step * 2));
+    if (v === cur[key]) return;
+    App.lastExpAt = Date.now();
+    try { await track.applyConstraints({ advanced: [{ [key]: v }] }); logProblem("luz", "Imagen " + (dir > 0 ? "oscura" : "quemada") + " (brillo " + Math.round(brightness) + "/255): se ajustó la cámara (" + key + " → " + Math.round(v * 100) / 100 + ")"); } catch (err) { /* la cámara no lo admite */ }
+  }
+
   /** Nitidez de la imagen actual (varianza del laplaciano en el centro): sube cuando está bien enfocada. */
   function sharpnessNow() {
     const fr = grabFrame(App.sensors.find((s) => s.enabled) || App.sensors[0], {}, Date.now(), false);
@@ -7108,7 +7396,26 @@
     return true;
   }
 
+  /** Interruptor «Cuadros fijos (plantilla HTC-2)» en la calibración. */
+  function ensureLayoutToggle() {
+    const anchor = $("#calCmp");
+    if (!anchor || $("#calFixed")) return;
+    const box = document.createElement("label");
+    box.className = "f inline fixed-toggle";
+    box.innerHTML = '<input type="checkbox" id="calFixed"> <span><b>Cuadros fijos (plantilla HTC-2):</b> ubica solo la pantalla; IN, OUT, humedad y hora se mueven juntos. Desactívalo solo para ajustar cada cuadro por separado.</span>';
+    anchor.parentNode.insertBefore(box, anchor);
+    $("#calFixed").addEventListener("change", (e) => {
+      const d = App.cal.draft;
+      if (!d) return;
+      d.fixedLayout = e.target.checked;
+      if (d.fixedLayout) { d.layoutBase = clone(d.fields); d.layoutAdj = { dx: 0, dy: 0, s: 1 }; }
+      persistDraft(); drawCalibration(false);
+    });
+  }
+
   function drawCalibration(grab, given) {
+    ensureLayoutToggle();
+    if ($("#calFixed") && App.cal.draft) $("#calFixed").checked = !!App.cal.draft.fixedLayout;
     const canvas = $("#calCanvas");
     if (!canvas || App.view !== "calibracion") return;
     let fr = App.cal.frozen;
@@ -7289,7 +7596,7 @@
       b.addEventListener("click", () => {
         const d = App.cal.draft, fr = App.cal.lastFrame, act = b.dataset.cal;
         const aspect = fr && fr.gray ? fr.gray.w / fr.gray.h : 16 / 9;
-        if (act === "reset") { App.cal.draft = clone(L.defaultCalibration(App.cal.sensorId)); openCalibration(); return; }
+        if (act === "reset") { App.cal.draft = Object.assign(clone(L.defaultCalibration(App.cal.sensorId)), { fixedLayout: true, layoutBase: null, layoutAdj: { dx: 0, dy: 0, s: 1 } }); applyLayout(App.cal.draft); openCalibration(); return; }
         if (act === "snap") {
           if (!fr || !fr.gray) return calMsg("No hay imagen: activa la cámara.", "crit");
           // un poco más grande que el cuadro actual, por si quedó corto
@@ -7370,7 +7677,8 @@
       const p = canvasPoint(rc, ev), hit = fieldAt(p, rc.width, rc.height);
       if (hit) { App.cal.field = hit.k; $$('input[name="calField"]').forEach((r) => (r.checked = r.value === hit.k)); }
       const f = App.cal.draft.fields[App.cal.field];
-      fdrag = { x0: p.x, y0: p.y, mode: hit ? hit.mode : "draw", f0: { x: f.x, y: f.y, w: f.w, h: f.h } };
+      fdrag = { x0: p.x, y0: p.y, mode: hit ? hit.mode : "draw", f0: { x: f.x, y: f.y, w: f.w, h: f.h }, adj0: Object.assign({ dx: 0, dy: 0, s: 1 }, App.cal.draft.layoutAdj || {}) };
+      if (App.cal.draft.fixedLayout && !hit) fdrag.mode = "none"; // con plantilla fija no se dibujan cuadros sueltos
       rc.setPointerCapture(ev.pointerId);
       drawCalibration(false);
     });
@@ -7380,6 +7688,14 @@
       const dx = (p.x - fdrag.x0) / W, dy = (p.y - fdrag.y0) / H;
       if (Math.abs(p.x - fdrag.x0) < 3 && Math.abs(p.y - fdrag.y0) < 3) return;
       fdrag.moved = true;
+      if (App.cal.draft.fixedLayout) {
+        if (fdrag.mode === "none") return;
+        const a0 = fdrag.adj0;
+        App.cal.draft.layoutAdj = fdrag.mode === "resize" ? Object.assign({}, a0, { s: Math.max(0.6, Math.min(1.5, a0.s * (f0.w + dx) / f0.w)) }) : Object.assign({}, a0, { dx: a0.dx + dx, dy: a0.dy + dy });
+        applyLayout(App.cal.draft);
+        drawCalibration(false);
+        return;
+      }
       if (fdrag.mode === "move") {
         f.x = Math.max(0, Math.min(1 - f0.w, f0.x + dx));
         f.y = Math.max(0, Math.min(1 - f0.h, f0.y + dy));
@@ -7500,8 +7816,11 @@
       $("#exFit").disabled = true;
       await new Promise((r) => setTimeout(r, 30));
       try {
-        const res = Seg.fitToExample(fr.gray, pxQuad(d.quad, fr.gray.w, fr.gray.h), d.fields, want, { lightSegments: d.lightSegments });
-        d.fields = res.fields; d.slantDeg = res.slantDeg;
+        const res = d.fixedLayout
+          ? Seg.fitLayout(fr.gray, pxQuad(d.quad, fr.gray.w, fr.gray.h), layoutTemplate(d), want, { lightSegments: d.lightSegments })
+          : Seg.fitToExample(fr.gray, pxQuad(d.quad, fr.gray.w, fr.gray.h), d.fields, want, { lightSegments: d.lightSegments });
+        if (d.fixedLayout) { d.layoutAdj = res.adj; applyLayout(d); } else d.fields = res.fields;
+        d.slantDeg = res.slantDeg;
         $("#calSlant").value = res.slantDeg; $("#calSlantOut").textContent = res.slantDeg + "°";
         drawCalibration(false);
         persistDraft();
@@ -7762,6 +8081,9 @@
     try { al = window.MonThermalUI && window.MonThermalUI.api ? await window.MonThermalUI.api("GET", "/api/alerts") : null; } catch (e) { al = null; }
     if (al && al.alerts && !(al.alerts.email.enabled && al.alerts.email.hasPass) && !(al.alerts.telegram.enabled && al.alerts.telegram.hasToken && al.alerts.telegram.chatId)) out.push({ id: "chan", level: "warn", title: "Activa las alertas por correo o Telegram", text: "Hoy solo suenan en este computador. Falta la contraseña de aplicación de Gmail o el token del bot Bioteva_ops_bot.", btn: ["Configurar alertas", "go:datos"] });
     else if (!al) out.push({ id: "svc", level: "info", title: "El servicio local no está corriendo", text: "Sin él no hay correos, Telegram ni vigilante que reabra la app. Se instala con el paquete y necesita Node.js.", btn: null });
+    if (al) {
+      try { const pw = await window.MonThermalUI.api("GET", "/api/power"); if (pw && pw.warnings && pw.warnings.length) out.unshift({ id: "power", level: "crit", title: "El computador se suspende y la app deja de leer", text: pw.warnings.join(" ") + " Ejecuta «Configurar energía» del paquete de instalación (responde S).", btn: null }); } catch (e) { /* sin dato */ }
+    }
     const day = await App.store.readingsRange(now - DAY, now);
     App.sensors.filter((s) => s.enabled).forEach((s) => {
       const rs = day.filter((r) => r.sensorId === s.id && r.source !== "simulation"), ck = L.controlKey(s);
@@ -8171,6 +8493,8 @@
           (App.backupError ? ' · <span class="crit-text">Último intento falló: ' + esc(App.backupError) + ".</span>" : "") + "</span></div>" +
           '<button class="btn primary" type="button" id="dPcBk">Guardar copia ahora</button></div>' +
         '<div class="conn-row"><div><b>Carpeta de reportes en este computador</b><span class="muted-text" id="dDirTxt">…</span></div><button class="btn" type="button" id="dDir">Elegir carpeta</button></div>' +
+        '<div class="conn-row"><div><b>Paquete de diagnóstico</b><span class="muted-text">Todo lo necesario para revisar y corregir la app en otro computador (con Claude Code): cierres y pausas con su causa de Windows, problemas, análisis, lecturas recientes, aprendizaje e imágenes de la pantalla del sensor. Sin contraseñas.</span></div>' +
+          '<button class="btn" type="button" id="dDiagCopy">Copiar resumen</button><button class="btn primary" type="button" id="dDiag">Descargar paquete</button></div>' +
         '<div class="conn-row"><div><b>Resumen de problemas</b><span class="muted-text">Errores y fallas de los últimos días agrupados, con cuántas veces pasaron y qué hacer. Para revisar y corregir.</span></div>' +
           '<select id="dProbDays" aria-label="Días"><option value="1">1 día</option><option value="7" selected>7 días</option><option value="30">30 días</option></select><button class="btn" type="button" id="dProb">Descargar resumen</button></div>' +
         '<div class="conn-row"><div><b>Reporte del día (HTML)</b><span class="muted-text">Gráficas, tabla por hora, cifras explicadas y hallazgos. Se guarda solo cada día en la carpeta de respaldos; aquí lo descargas cuando quieras.</span></div>' +
@@ -8219,6 +8543,8 @@
     renderLearnPanel();
     getSaveDir().then((d) => { const t = $("#dDirTxt"); if (t) t.textContent = d.handle ? "«" + d.handle.name + "»" + (d.perm === "granted" ? " · guardando cada día" : " · falta confirmar el permiso (toca «Elegir carpeta»)") : "Sin elegir: elige dónde guardar el Excel, el reporte y la copia de cada día."; });
     $("#dDir").addEventListener("click", async () => { await chooseSaveDir(); renderDatos(); renderBanners(); });
+    $("#dDiag").addEventListener("click", async () => { download(new Blob([JSON.stringify(await buildDiagnostics())], { type: "application/json" }), "bioteva-diagnostico_" + stamp() + ".json"); toast("Paquete descargado: llévalo al computador con Claude Code y pídele que lo analice."); });
+    $("#dDiagCopy").addEventListener("click", async () => { try { await navigator.clipboard.writeText(await diagnosticsText(await buildDiagnostics())); toast("Resumen copiado."); } catch (e) { toast("No se pudo copiar.", "warn"); } });
     $("#dProb").addEventListener("click", async () => { const n = Number($("#dProbDays").value); download(new Blob([await buildProblemsHtml(n)], { type: "text/html" }), "bioteva-problemas_" + stamp() + ".html"); });
     $("#dPcBk").addEventListener("click", async (ev) => {
       ev.target.disabled = true;
@@ -8502,8 +8828,14 @@
     App.migrateContinuous = !!saved && (saved.cfgV || 0) < 6;
     if (App.migrateContinuous) Object.assign(saved, { intervalSec: 10, nightIntervalSec: 0, energySaver: false, storeEverySec: 60, chartStepMin: 5 });
     App.migrateLimits = !!saved && (saved.cfgV || 0) < 7;
-    if (saved) saved.cfgV = 7;
+    App.migrateLayout = !saved || (saved.cfgV || 0) < 8;
+    if (saved) saved.cfgV = 8;
     App.settings = L.validateSettings(saved || {}).value;
+    if (App.migrateLayout) {
+      // la distribución que la persona ya ajustó pasa a ser la plantilla del sensor: desde ahora se mueve en bloque
+      App.sensors.forEach((s) => { if (s.calibration && s.calibration.fixedLayout == null) { s.calibration.fixedLayout = true; s.calibration.layoutBase = clone(s.calibration.fields); s.calibration.layoutAdj = { dx: 0, dy: 0, s: 1 }; } });
+      await saveSensors();
+    }
     if (App.migrateLimits) {
       let changed = false;
       App.sensors.forEach((s) => {
@@ -8514,6 +8846,8 @@
     if (App.migrateSchedule || App.migrateContinuous) { await App.store.setKV("settings", App.settings); setTimeout(() => toast("Lectura continua: la cámara lee cada 10 s y queda encendida; se guarda una lectura por minuto (y siempre los cambios y alertas); gráficas con un punto cada 5 min. Se cambia en Ajustes → Lectura y alertas."), 2500); }
     App.problems = (await App.store.getKV("problems")) || [];
     await loadLearn();
+    await lifecycleStart();
+    setTimeout(() => restoreLearnFromDisk().catch(() => {}), 5000);
     window.addEventListener("error", (e) => logProblem("programa", (e.message || "Error") + (e.filename ? " (" + e.filename.split("/").pop() + ":" + e.lineno + ")" : "")));
     window.addEventListener("unhandledrejection", (e) => logProblem("programa", "Promesa sin manejar: " + (e.reason && e.reason.message ? e.reason.message : e.reason)));
     const sensors = await App.store.getKV("sensors");

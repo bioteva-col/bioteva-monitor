@@ -548,3 +548,26 @@ ol.cal-progress li[data-calstep], ol.cal-progress li[data-calsensor] { cursor: p
 /* ── v20: barra de cámara en Inicio ── */
 .cam-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; }
 .cam-picker select { max-width: 100%; min-width: 0; flex: 1 1 220px; }
+
+/* ── v25: vista de lo que ve la cámara + escritorio compacto (todo en una pantalla) ── */
+.lcd-view { margin: 10px 0 0; }
+.lcd-view canvas { width: 100%; max-width: 320px; height: auto; border-radius: 8px; border: 1px solid var(--line); background: #000; display: block; }
+.lcd-view figcaption { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.fixed-toggle { margin: 8px 0; }
+@media (min-width: 1100px) {
+  .wrap { max-width: 1840px; padding: 0 18px; }
+  body { font-size: 14px; }
+  .panel > header h2, .box-head h2 { font-size: 17px; }
+  .panel-body { padding: 12px 16px; }
+  .box > .box-head { padding: 8px 14px; }
+  .box-body { padding: 10px 14px !important; gap: 8px !important; }
+  .hero-pair .hero-num { font-size: 46px; }
+  .hero-what, .read-when { font-size: 11px; }
+  .boxes { grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 12px; }
+  .home { gap: 12px; }
+  .home-charts { margin-top: 12px; }
+  .home-charts-grid { grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; }
+  .trio { gap: 12px; }
+  .act p { font-size: 13px; }
+  .lcd-view canvas { max-width: 260px; }
+}

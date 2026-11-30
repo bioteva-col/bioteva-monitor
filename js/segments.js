@@ -1667,6 +1667,56 @@
    * expected: { key: texto } (solo los que se escribieron). La inclinación es común a todos.
    * @returns { fields, slantDeg, result: { key: { text, confidence, ok } } }
    */
+  /** Aplica a la plantilla de campos un ajuste común: desplazamiento (dx, dy) y escala s alrededor del centro. */
+  function layoutApply(template, adj, keepFrom) {
+    adj = adj || { dx: 0, dy: 0, s: 1 };
+    var out = {};
+    Object.keys(template).forEach(function (k) {
+      var t = template[k], s = adj.s || 1;
+      var cx = 0.5 + (t.x + t.w / 2 - 0.5) * s + (adj.dx || 0), cy = 0.5 + (t.y + t.h / 2 - 0.5) * s + (adj.dy || 0);
+      out[k] = Object.assign({}, t, { x: cx - (t.w * s) / 2, y: cy - (t.h * s) / 2, w: t.w * s, h: t.h * s }, keepFrom && keepFrom[k] ? { enabled: keepFrom[k].enabled } : {});
+    });
+    return out;
+  }
+  /**
+   * «Ajustar a lo que ves» con la plantilla fija: busca UN desplazamiento, escala e inclinación de dígitos
+   * comunes a todos los cuadros que hacen que la app lea lo que la persona escribió. Los cuadros nunca se
+   * separan entre sí (el HTC-2 siempre tiene IN, OUT, humedad y hora en el mismo lugar de la pantalla).
+   */
+  function fitLayout(frame, quad, template, expected, opts) {
+    opts = opts || {};
+    var lcd = prepareLcd(frame, quad, 480), W = lcd.size.w, H = lcd.size.h;
+    var keys = Object.keys(expected).filter(function (k) { return template[k] && expected[k] != null && expected[k] !== ""; });
+    var norm = function (k, t) { t = String(t || "").replace(",", "."); return k === "time" ? t.replace(/^0(\d:)/, "$1") : t; };
+    var score = function (adj, slant) {
+      var fs = layoutApply(template, adj), sc = 0, res = {};
+      keys.forEach(function (k) {
+        var f = fs[k];
+        var r = decodeField(lcd.img, { x: f.x * W, y: f.y * H, w: f.w * W, h: f.h * H }, { digits: f.digits, decimals: f.decimals, slantDeg: slant, lightSegments: opts.lightSegments, format: k === "time" ? "time" : "number", learn: opts.learnFor ? opts.learnFor(k) : null });
+        var ok = norm(k, r.text) === norm(k, expected[k]);
+        res[k] = { text: r.text, confidence: r.confidence, ok: ok };
+        sc += ok ? 100 + r.confidence : r.confidence * 0.2;
+      });
+      return { sc: sc, res: res };
+    };
+    var best = null;
+    [0, 4, 8, 12].forEach(function (sl) { var v = score({ dx: 0, dy: 0, s: 1 }, sl); if (!best || v.sc > best.v.sc) best = { adj: { dx: 0, dy: 0, s: 1 }, sl: sl, v: v }; });
+    var grid = function (c, step, n, scales) {
+      for (var i = -n; i <= n; i++) for (var j = -n; j <= n; j++) scales.forEach(function (s) {
+        var adj = { dx: c.dx + i * step, dy: c.dy + j * step, s: s };
+        var v = score(adj, best.sl);
+        if (v.sc > best.v.sc + 0.01) best = { adj: adj, sl: best.sl, v: v };
+      });
+    };
+    grid({ dx: 0, dy: 0 }, 0.02, 4, [0.92, 1, 1.08]);
+    var c1 = best.adj;
+    grid(c1, 0.008, 2, [c1.s * 0.97, c1.s, c1.s * 1.03]);
+    [best.sl - 2, best.sl + 2].forEach(function (sl) { if (sl < -2 || sl > 16) return; var v = score(best.adj, sl); if (v.sc > best.v.sc + 0.01) best = { adj: best.adj, sl: sl, v: v }; });
+    var round = function (x) { return Math.round(x * 1000) / 1000; };
+    var adj = { dx: round(best.adj.dx), dy: round(best.adj.dy), s: round(best.adj.s) };
+    return { adj: adj, fields: layoutApply(template, adj), slantDeg: best.sl, result: best.v.res };
+  }
+
   function fitToExample(frame, quad, fields, expected, opts) {
     opts = opts || {};
     var lcd = prepareLcd(frame, quad, 480), img = lcd.img, W = img.w, H = img.h;
@@ -2120,6 +2170,43 @@
     return q.map(function (p) { return { x: c.x + (p.x - c.x) * k, y: c.y + (p.y - c.y) * k }; });
   }
 
+  /** Curva de brillo: g < 1 aclara las sombras (poca luz), g > 1 oscurece (mucha luz / reflejos). */
+  function gammaImg(img, g) {
+    var lut = new Uint8ClampedArray(256), out = gray(img.w, img.h);
+    for (var i = 0; i < 256; i++) lut[i] = Math.round(255 * Math.pow(i / 255, g));
+    for (var j = 0; j < img.d.length; j++) out.d[j] = lut[Math.round(img.d[j])];
+    return out;
+  }
+  /**
+   * Contraste LOCAL: a cada punto se le resta el promedio de su vecindad (radio r). Corrige la luz
+   * despareja (una linterna que ilumina un lado, sombras, reflejos parciales) y deja los segmentos
+   * con el mismo contraste en toda la pantalla.
+   */
+  function localContrast(img, r) {
+    var W = img.w, H = img.h, I = new Float64Array((W + 1) * (H + 1)), out = gray(W, H), y, x;
+    for (y = 0; y < H; y++) { var row = 0; for (x = 0; x < W; x++) { row += img.d[y * W + x]; I[(y + 1) * (W + 1) + x + 1] = I[y * (W + 1) + x + 1] + row; } }
+    var vals = new Float32Array(W * H), lo = Infinity, hi = -Infinity;
+    for (y = 0; y < H; y++) for (x = 0; x < W; x++) {
+      var x0 = Math.max(0, x - r), x1 = Math.min(W, x + r + 1), y0 = Math.max(0, y - r), y1 = Math.min(H, y + r + 1);
+      var m = (I[y1 * (W + 1) + x1] - I[y0 * (W + 1) + x1] - I[y1 * (W + 1) + x0] + I[y0 * (W + 1) + x0]) / ((x1 - x0) * (y1 - y0));
+      var v = img.d[y * W + x] - m; vals[y * W + x] = v; if (v < lo) lo = v; if (v > hi) hi = v;
+    }
+    var k = hi > lo ? 255 / (hi - lo) : 1;
+    for (var i2 = 0; i2 < vals.length; i2++) out.d[i2] = (vals[i2] - lo) * k;
+    return out;
+  }
+  /** Versiones de la pantalla para reintentar los campos dudosos: [nombre, imagen preprocesada, segmentos claros]. */
+  function lightVariants(lcd, lightSegments) {
+    var raw = lcd.raw, r = Math.max(6, Math.round(Math.min(raw.w, raw.h) / 10));
+    var prep = function (im) { return normalize(boxBlur3(im), 0.01, 0.99); };
+    return [
+      ["contraste local", prep(localContrast(raw, r)), !!lightSegments],
+      ["más clara", prep(gammaImg(raw, 0.5)), !!lightSegments],
+      ["más oscura", prep(gammaImg(raw, 1.8)), !!lightSegments],
+      ["invertida", lcd.img, !lightSegments],
+    ];
+  }
+
   /** Gira un cuadrilátero alrededor de su centro (grados, sentido horario en la imagen). */
   function rotateQuad(q, deg) {
     var c = quadCenter(q), a = (deg * Math.PI) / 180, co = Math.cos(a), si = Math.sin(a);
@@ -2147,17 +2234,17 @@
     opts = opts || {};
     var keys = Object.keys(fields).filter(function (k) { return fields[k] && fields[k].enabled !== false; });
     var fmtOf = function (k) { return k === "time" ? "time" : "number"; };
-    var readAt = function (q, slant, only) {
+    var readAt = function (q, slant, only, imgOverride, lightOverride) {
       var lcd = prepareLcd(frame, q, opts.width || 480), W = lcd.size.w, H = lcd.size.h, res = {};
       (only || keys).forEach(function (k) {
         var f = fields[k];
-        res[k] = decodeField(lcd.img, { x: f.x * W, y: f.y * H, w: f.w * W, h: f.h * H }, { digits: f.digits, decimals: f.decimals, slantDeg: slant, lightSegments: opts.lightSegments, format: fmtOf(k), learn: opts.learnFor ? opts.learnFor(k) : null });
+        res[k] = decodeField(imgOverride || lcd.img, { x: f.x * W, y: f.y * H, w: f.w * W, h: f.h * H }, { digits: f.digits, decimals: f.decimals, slantDeg: slant, lightSegments: lightOverride == null ? opts.lightSegments : lightOverride, format: fmtOf(k), learn: opts.learnFor ? opts.learnFor(k) : null });
       });
       return { lcd: lcd, res: res };
     };
     var slant0 = opts.slantDeg || 0, minConf = opts.minConf == null ? 60 : opts.minConf;
     var base = readAt(quad, slant0);
-    var out = { lcd: base.lcd, results: Object.assign({}, base.res), angle: {}, tried: 1 };
+    var out = { lcd: base.lcd, results: Object.assign({}, base.res), angle: {}, variant: {}, tried: 1 };
     var weak = function () {
       return keys.filter(function (k) { var r = out.results[k]; return !base.res[k].blank && (!fieldOk(r, k, fields[k]) || r.confidence < minConf); });
     };
@@ -2190,6 +2277,20 @@
         if (fieldOk(r, k, fields[k]) && (!fieldOk(cur, k, fields[k]) || r.confidence > cur.confidence + 5)) { out.results[k] = r; out.angle[k] = best.a; }
       });
     });
+    // 3) Luz: los que siguen dudosos se releen con la imagen corregida (contraste local, más clara,
+    //    más oscura, invertida) y se queda la versión que lee con más confianza y forma posible.
+    if (opts.light !== false && weak().length) {
+      var lcdB = prepareLcd(frame, q1, opts.width || 480), sl1 = slant0;
+      lightVariants(lcdB, opts.lightSegments).forEach(function (vr) {
+        var w = weak();
+        if (!w.length) return;
+        var v = readAt(q1, sl1, w, vr[1], vr[2]); out.tried++;
+        w.forEach(function (k) {
+          var r = v.res[k], cur = out.results[k];
+          if (fieldOk(r, k, fields[k]) && (!fieldOk(cur, k, fields[k]) || r.confidence > cur.confidence + 5)) { out.results[k] = r; out.angle[k] = best.a; out.variant[k] = vr[0]; }
+        });
+      });
+    }
     return out;
   }
 
@@ -2514,6 +2615,10 @@
     b64ToThumb: b64ToThumb,
     decodeField: decodeField,
     readLcd: readLcd,
+    layoutApply: layoutApply,
+    fitLayout: fitLayout,
+    localContrast: localContrast,
+    gammaImg: gammaImg,
     makeKnn: makeKnn,
     ruleChar: ruleChar,
     learnAccuracy: learnAccuracy,
