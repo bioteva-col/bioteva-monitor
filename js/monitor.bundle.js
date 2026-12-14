@@ -3030,6 +3030,7 @@
     }
 
     if (!/^-?\d+(\.\d+)?$/.test(text)) return invalid(["OCR_UNCERTAIN"], "Texto no numérico \"" + text + "\"");
+    if (/^-?0\d/.test(text)) return invalid(["OCR_UNCERTAIN"], "\"" + text + "\" tiene un cero a la izquierda: el termohigrómetro nunca lo muestra (un dígito se leyó mal).");
 
     var value = Number(text), confidence = ocr.confidence, flags = [], note;
     var decimals = ctx.roi ? ctx.roi.decimals || 0 : 0;
@@ -3054,11 +3055,15 @@
     var inRange = function (v) { return plausible(key, v, s) && inDeviceRange(key, v); };
     var altFix = function () {
       var c = ((ocr && ocr.alts) || []).map(function (t) { return String(t).trim().replace(",", "."); })
-        .filter(function (t) { return /^-?\d+(\.\d+)?$/.test(t) && (decimals === 0 || t.indexOf(".") >= 0); })
+        .filter(function (t) { return /^-?\d+(\.\d+)?$/.test(t) && !/^-?0\d/.test(t) && (decimals === 0 || t.indexOf(".") >= 0); })
         .map(function (t) { return { t: t, v: Number(t) }; })
         .filter(function (x) { return inRange(x.v); });
       if (prev != null) c = c.filter(function (x) { return Math.abs(x.v - prev) <= lim; }).sort(function (a, b) { return Math.abs(a.v - prev) - Math.abs(b.v - prev); });
-      else if (c.length !== 1) return null; // sin lectura anterior solo si hay UNA alternativa posible
+      else if (ctx.refValue != null && key !== "humidity") {
+        var rl = driftLimit(s, ctx.refAgeMs || 0);
+        c = c.filter(function (x) { return Math.abs(x.v - ctx.refValue) <= rl; }).sort(function (a, b) { return Math.abs(a.v - ctx.refValue) - Math.abs(b.v - ctx.refValue); });
+      }
+      else if (c.length !== 1) return null; // sin referencia: solo si hay UNA alternativa posible
       return c[0] || null;
     };
     var applyFix = function (fx, why) {
@@ -3141,7 +3146,7 @@
 
     var condition = "ok";
     if (cap.captureStatus === "camera_error") condition = "camera_error";
-    else if (cap.brightness != null && cap.brightness < (S.darkLevel == null ? 30 : S.darkLevel)) condition = "dark"; // de noche sin luz la cámara no ve los dígitos
+    else if (cap.brightness != null && cap.brightness < (S.darkLevel == null ? 30 : S.darkLevel) && !Object.keys(cap.fields || {}).some(function (k) { var f = cap.fields[k]; return k !== "time" && f && f.confidence >= 70; })) condition = "dark"; // de noche sin luz la cámara no ve los dígitos
     else if (cap.referenceDiffScore != null && cap.referenceDiffScore >= S.notDetectedRefDiff) condition = "not_detected";
     else if (cap.contrast != null && cap.contrast < S.minContrast) condition = "blank";
 
@@ -3248,7 +3253,7 @@
     }
 
     // ---- periodo sin datos ----
-    if (prevAny && now - prevAny.ts > (S.noDataCycles + 0.5) * Math.max(intervalAt(S, prevAny.ts), intervalAt(S, now)) * 1000) {
+    if (prevAny && now - prevAny.ts > Math.max(5 * 60000, (S.noDataCycles + 0.5) * Math.max(intervalAt(S, prevAny.ts), intervalAt(S, now)) * 1000)) {
       emit("DATA_GAP", now - prevAny.ts >= 15 * 60000 ? "WARNING" : "INFO", null, round1((now - prevAny.ts) / 60000), null, null,
         "Sin lecturas de " + name + " entre " + fmtTime(prevAny.ts) + " y " + fmtTime(now) + " (" + fmtDuration(now - prevAny.ts) + "). Posible interrupción del monitoreo (equipo apagado, suspendido o navegador cerrado). Se requiere verificación.");
     }
@@ -5430,7 +5435,7 @@
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
   }
   // Versión de la app (cámbiala junto con VERSION de sw.js al publicar).
-  const APP_VERSION = "v25", APP_DATE = "30-nov-2026";
+  const APP_VERSION = "v26", APP_DATE = "14-dic-2026";
   const BACKUP_URL = "http://127.0.0.1:4479/api/backup";
   const u8ToB64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
   /**
@@ -5922,14 +5927,14 @@
   function quadPx(cal, w, h) { return cal.quad.map((p) => ({ x: p.x * w, y: p.y * h })); }
 
   /** Rectifica, preprocesa y lee los campos de un sensor en un fotograma. */
-  function analyzeSensor(sensor, gray, cal, updateThumb) {
+  function analyzeSensor(sensor, gray, cal, updateThumb, fast) {
     const learnFn = App.learn && learnerFor(sensor.id);
     cal = cal || sensor.calibration;
     const q = quadPx(cal, gray.w, gray.h);
     // Lectura tolerante a una pequeña inclinación del sensor: los campos dudosos se releen girando el cuadro.
     const enabledFields = {};
     L.FIELD_KEYS.forEach((key) => { const f = cal.fields[key]; if (f && f.enabled) enabledFields[key] = f; });
-    const rd = Seg.readLcd(gray, q, enabledFields, { slantDeg: cal.slantDeg, lightSegments: cal.lightSegments, learnFor: learnFn ? (k) => (k === "time" ? null : learnFn()) : null });
+    const rd = Seg.readLcd(gray, q, enabledFields, { slantDeg: cal.slantDeg, lightSegments: cal.lightSegments, tilt: fast ? false : undefined, light: fast ? false : undefined, learnFor: learnFn ? (k) => (k === "time" ? null : learnFn()) : null });
     const lcd = rd.lcd;
     const size = lcd.size, raw = lcd.raw, clean = lcd.img;
     const fields = {}, details = {};
@@ -6323,7 +6328,7 @@
           rememberLcd(sensor, a0);
           const moved = realign(sensor, fr.gray, a0.capture);
           if (moved) a0 = moved;
-          const more = ex.map((f) => analyzeSensor(sensor, f.gray, null, false).capture);
+          const more = ex.map((f) => analyzeSensor(sensor, f.gray, null, false, true).capture);
           capture = a0.capture;
           App.lastDetails = App.lastDetails || {};
           App.lastDetails[sensor.id] = a0.details;
@@ -6378,7 +6383,13 @@
     } finally {
       if (App.lightOn) { App.lightOn = false; window.MonThermalUI.readingLight(false); }
       App.busy = false;
-      if (App.running) App.nextAt = now + L.intervalAt(S, now) * 1000;
+      const dur = Date.now() - now;
+      App.cycleMs = dur;
+      if (App.running) App.nextAt = Math.max(now + L.intervalAt(S, now) * 1000, Date.now() + Math.min(dur, 60000));
+      if (dur > 2 * L.intervalAt(S, now) * 1000 && Date.now() - (App.slowWarnAt || 0) > 6 * HOUR) {
+        App.slowWarnAt = Date.now();
+        logProblem("rendimiento", "Cada lectura tarda " + Math.round(dur / 1000) + " s y el intervalo es de " + L.intervalAt(S, now) + " s: el computador no alcanza; se lee cada ~" + Math.round(Math.max(dur, L.intervalAt(S, now) * 1000) * 2 / 1000) + " s. Sube el intervalo a 30–60 s en Ajustes.");
+      }
       // Ahorro: con lecturas cada 5 min o más, la cámara se apaga hasta la próxima (no en Cámara/Calibrar).
       if (App.running && S.frameSource === "camera" && S.energySaver && !App.isExtension && L.intervalAt(S, now) >= 1800 && ["camara", "calibracion"].indexOf(App.view) < 0 && App.cam.status === "active") {
         stopCameras();

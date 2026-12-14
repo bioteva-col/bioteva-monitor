@@ -327,6 +327,7 @@
     }
 
     if (!/^-?\d+(\.\d+)?$/.test(text)) return invalid(["OCR_UNCERTAIN"], "Texto no numérico \"" + text + "\"");
+    if (/^-?0\d/.test(text)) return invalid(["OCR_UNCERTAIN"], "\"" + text + "\" tiene un cero a la izquierda: el termohigrómetro nunca lo muestra (un dígito se leyó mal).");
 
     var value = Number(text), confidence = ocr.confidence, flags = [], note;
     var decimals = ctx.roi ? ctx.roi.decimals || 0 : 0;
@@ -351,11 +352,15 @@
     var inRange = function (v) { return plausible(key, v, s) && inDeviceRange(key, v); };
     var altFix = function () {
       var c = ((ocr && ocr.alts) || []).map(function (t) { return String(t).trim().replace(",", "."); })
-        .filter(function (t) { return /^-?\d+(\.\d+)?$/.test(t) && (decimals === 0 || t.indexOf(".") >= 0); })
+        .filter(function (t) { return /^-?\d+(\.\d+)?$/.test(t) && !/^-?0\d/.test(t) && (decimals === 0 || t.indexOf(".") >= 0); })
         .map(function (t) { return { t: t, v: Number(t) }; })
         .filter(function (x) { return inRange(x.v); });
       if (prev != null) c = c.filter(function (x) { return Math.abs(x.v - prev) <= lim; }).sort(function (a, b) { return Math.abs(a.v - prev) - Math.abs(b.v - prev); });
-      else if (c.length !== 1) return null; // sin lectura anterior solo si hay UNA alternativa posible
+      else if (ctx.refValue != null && key !== "humidity") {
+        var rl = driftLimit(s, ctx.refAgeMs || 0);
+        c = c.filter(function (x) { return Math.abs(x.v - ctx.refValue) <= rl; }).sort(function (a, b) { return Math.abs(a.v - ctx.refValue) - Math.abs(b.v - ctx.refValue); });
+      }
+      else if (c.length !== 1) return null; // sin referencia: solo si hay UNA alternativa posible
       return c[0] || null;
     };
     var applyFix = function (fx, why) {
@@ -438,7 +443,7 @@
 
     var condition = "ok";
     if (cap.captureStatus === "camera_error") condition = "camera_error";
-    else if (cap.brightness != null && cap.brightness < (S.darkLevel == null ? 30 : S.darkLevel)) condition = "dark"; // de noche sin luz la cámara no ve los dígitos
+    else if (cap.brightness != null && cap.brightness < (S.darkLevel == null ? 30 : S.darkLevel) && !Object.keys(cap.fields || {}).some(function (k) { var f = cap.fields[k]; return k !== "time" && f && f.confidence >= 70; })) condition = "dark"; // de noche sin luz la cámara no ve los dígitos
     else if (cap.referenceDiffScore != null && cap.referenceDiffScore >= S.notDetectedRefDiff) condition = "not_detected";
     else if (cap.contrast != null && cap.contrast < S.minContrast) condition = "blank";
 
@@ -545,7 +550,7 @@
     }
 
     // ---- periodo sin datos ----
-    if (prevAny && now - prevAny.ts > (S.noDataCycles + 0.5) * Math.max(intervalAt(S, prevAny.ts), intervalAt(S, now)) * 1000) {
+    if (prevAny && now - prevAny.ts > Math.max(5 * 60000, (S.noDataCycles + 0.5) * Math.max(intervalAt(S, prevAny.ts), intervalAt(S, now)) * 1000)) {
       emit("DATA_GAP", now - prevAny.ts >= 15 * 60000 ? "WARNING" : "INFO", null, round1((now - prevAny.ts) / 60000), null, null,
         "Sin lecturas de " + name + " entre " + fmtTime(prevAny.ts) + " y " + fmtTime(now) + " (" + fmtDuration(now - prevAny.ts) + "). Posible interrupción del monitoreo (equipo apagado, suspendido o navegador cerrado). Se requiere verificación.");
     }
