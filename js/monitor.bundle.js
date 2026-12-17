@@ -5435,7 +5435,7 @@
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
   }
   // Versión de la app (cámbiala junto con VERSION de sw.js al publicar).
-  const APP_VERSION = "v26", APP_DATE = "14-dic-2026";
+  const APP_VERSION = "v27", APP_DATE = "16-dic-2026";
   const BACKUP_URL = "http://127.0.0.1:4479/api/backup";
   const u8ToB64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
   /**
@@ -9194,8 +9194,8 @@
     const sch = p.schedule || {}, ui = PLUG_UI[p.state] || PLUG_UI.UNKNOWN, t = (f, v, ph) => '<input data-f="' + f + '" value="' + H.esc(v || "") + '" placeholder="' + ph + '" style="width:62px">';
     return '<tr data-i="' + i + '"><td><input type="checkbox" data-f="enabled"' + (p.enabled ? " checked" : "") + ' aria-label="Activo"></td>' +
       '<td><input data-f="name" value="' + H.esc(p.name || "") + '" maxlength="40" style="width:120px"></td>' +
-      '<td><select data-f="type">' + [["hs105", "TP-Link Kasa"], ["sim", "Simulado"]].map((o) => '<option value="' + o[0] + '"' + ((p.type || "hs105") === o[0] ? " selected" : "") + ">" + o[1] + "</option>").join("") + "</select></td>" +
-      '<td><input data-f="host" value="' + H.esc(p.host || "") + '" placeholder="192.168.x.x" style="width:120px"></td>' +
+      '<td><select data-f="type">' + [["hs105", "TP-Link Kasa"], ["relay", "Relé USB (COM)"], ["ykush", "Hub USB YKUSH"], ["sim", "Simulado"]].map((o) => '<option value="' + o[0] + '"' + ((p.type || "hs105") === o[0] ? " selected" : "") + ">" + o[1] + "</option>").join("") + "</select></td>" +
+      '<td><input data-f="host" value="' + H.esc(p.host || "") + '" placeholder="IP · COM3 · 1" title="Kasa: IP del enchufe · Relé USB: puerto COM (p. ej. COM3) · Hub YKUSH: puerto 1, 2 o 3" style="width:120px"></td>' +
       "<td>" + t("on", sch.on, "18:00") + " a " + t("off", sch.off, "06:00") + "</td>" +
       '<td><label><input type="checkbox" data-f="readingLight"' + (p.readingLight ? " checked" : "") + "> sí</label> " + t("lightFrom", p.lightFrom, "18:00") + " a " + t("lightTo", p.lightTo, "06:00") +
         ' · espera <input data-f="leadSec" type="number" min="1" max="60" value="' + H.esc(p.leadSec || 5) + '" style="width:50px"> s</td>' +
@@ -9212,12 +9212,18 @@
       '</tbody></table></div><p class="form-err" hidden></p><p class="hint" style="padding:0 16px 14px">' +
       "<b>Horario</b>: el enchufe se enciende y se apaga solo a esas horas (déjalo vacío si no lo quieres). " +
       "<b>Luz para leer los sensores</b>: en cada lectura la app enciende esta luz, espera los segundos indicados, toma las fotos y la vuelve a apagar; solo dentro de la franja (p. ej. 18:00 a 06:00, de noche). Si ya estaba encendida, no la toca. Si la app se cierra con la luz encendida, se apaga sola a los 10 minutos. " +
-      "Funciona con enchufes TP-Link <b>Kasa</b> (HS100, HS103, HS105, HS110, KP105, KP115…) en la misma red Wi-Fi 2,4 GHz. Los enchufes <b>Tapo</b> (P100, P105, P110) usan otro protocolo y aún no son compatibles. Las lámparas de calor de cada caja se configuran arriba, en «Cajas, sensores y enchufes».</p></form>";
+      "Funciona con enchufes TP-Link <b>Kasa</b> (HS100, HS103, HS105, HS110, KP105, KP115…) en la misma red Wi-Fi 2,4 GHz. Los enchufes <b>Tapo</b> (P100, P105, P110) usan otro protocolo y aún no son compatibles. <b>Lámpara USB:</b> un puerto USB normal del computador no se puede apagar por software; conéctala a un <b>relé USB</b> tipo LCUS-1 (chip CH340, se ve como puerto COM; en «IP / puerto» escribe p. ej. COM3) o a un <b>hub YKUSH</b> (puerto 1–3, necesita el programa ykushcmd del fabricante), o usa un enchufe Kasa con un cargador USB. <button class="btn small" type="button" id="comList">Ver puertos COM</button> <span id="comOut" class="muted-text"></span> Las lámparas de calor de cada caja se configuran arriba, en «Cajas, sensores y enchufes».</p></form>";
   }
 
   function bindPlugs(plugs) {
     const fp = document.getElementById("thPlugs");
     if (!fp) return;
+    const cl = document.getElementById("comList");
+    if (cl) cl.addEventListener("click", async () => {
+      const out = document.getElementById("comOut");
+      try { const r = await gw("GET", "/api/serial-ports"); const ds = r.devices || []; out.textContent = ds.length ? ds.map((d) => d.port + " = " + d.name + (d.relay ? " ✓ (posible relé USB)" : " (no es un relé: no lo uses)")).join(" · ") : "No hay puertos COM: el relé no está conectado o falta su controlador CH340."; }
+      catch (e) { out.textContent = "El servicio local no responde: " + e.message; }
+    });
     const collect = () => [...fp.querySelectorAll("tbody tr")].map((tr, k) => {
       const g = (f) => tr.querySelector('[data-f="' + f + '"]'), prev = plugs[Number(tr.dataset.i)] || {};
       return { id: prev.id || "enchufe-" + Date.now().toString(36) + k, name: g("name").value.trim() || "Enchufe " + (k + 1), enabled: g("enabled").checked, type: g("type").value, host: g("host").value.trim(),
