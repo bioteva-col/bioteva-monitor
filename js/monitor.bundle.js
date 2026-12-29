@@ -3003,6 +3003,14 @@
     if (cap.referenceDiffScore != null && cap.referenceDiffScore >= S.notDetectedRefDiff) return false;
     return !!(f && f.text && f.confidence >= (S.minConfidence == null ? 70 : S.minConfidence));
   }
+  /** Prueba de tapa cerrada: ¿siguió leyendo sin pausas largas entre from y to? times = hora de cada lectura. */
+  function lidTestResult(times, from, to, intervalSec) {
+    var ts = times.filter(function (t) { return t >= from && t <= to; }).sort(function (a, b) { return a - b; });
+    var pts = [from].concat(ts, [to]), gap = 0;
+    for (var i = 1; i < pts.length; i++) gap = Math.max(gap, pts[i] - pts[i - 1]);
+    var limit = Math.max(3 * intervalSec * 1000, 2 * 60000);
+    return { minutes: (to - from) / 60000, readings: ts.length, maxGapMin: gap / 60000, enough: to - from >= Math.max(3 * 60000, 2 * intervalSec * 1000), ok: ts.length > 0 && gap <= limit };
+  }
   var LIGHT_RETRY_MS = 30 * 60000;
   /** ¿Encender la lámpara? Solo si algún sensor no se lee, y no si las 2 últimas veces encenderla no sirvió (se reintenta a los 30 min). */
   function lightNeeded(mem, unread, now) {
@@ -4285,6 +4293,7 @@
     intervalAt: intervalAt,
     readableCapture: readableCapture,
     lightNeeded: lightNeeded,
+    lidTestResult: lidTestResult,
     lightResult: lightResult,
     DEFAULT_LIMITS: DEFAULT_LIMITS,
     STORE_OPTIONS: STORE_OPTIONS,
@@ -5590,7 +5599,7 @@
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
   }
   // Versión de la app (cámbiala junto con VERSION de sw.js al publicar).
-  const APP_VERSION = "v29", APP_DATE = "29-dic-2026";
+  const APP_VERSION = "v30", APP_DATE = "29-dic-2026";
   const BACKUP_URL = "http://127.0.0.1:4479/api/backup";
   const u8ToB64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
   /**
@@ -6567,6 +6576,7 @@
       }
       if (App.realignDirty) { App.realignDirty = false; saveSensors(); }
       App.lastCycleAt = now;
+      App.cycleTimes = (App.cycleTimes || []).concat(now).slice(-4000);
       await App.store.setKV("lastCycleAt", now);
       if (now - App.lastPurge > HOUR) {
         App.lastPurge = now;
@@ -8277,6 +8287,54 @@
    * permiso de cámara, carpeta de reportes, canales de alerta, luz nocturna, recalibrar un sensor.
    * Cada ítem: { id, level, title, text, btn: [texto, acción] }.
    */
+  /** Cambia (o deshace) la configuración de energía de Windows, solo tras confirmarlo la persona. */
+  async function applyLid(undo) {
+    if (!confirm(undo ? "¿Volver a la configuración de energía que tenía este computador?" : "Se cambiará la configuración de energía de Windows en este computador:\n\n• Al cerrar la tapa: no se suspende (la pantalla sí se apaga).\n• No se suspende ni hiberna solo, ni con batería.\n• Con la tapa abierta, la pantalla se apaga a los 2 minutos.\n• La cámara USB no se duerme.\n\nSi lo vas a llevar en un bolso, apágalo antes: cerrado seguirá encendido y se calienta. ¿Continuar?")) return null;
+    try {
+      const r = await window.MonThermalUI.api("POST", "/api/power/lid", { undo: !!undo });
+      if (undo) toast("Se restauró la configuración de energía anterior.");
+      else toast(r.ready ? "Listo: ya puedes cerrar la tapa y la app sigue leyendo." : "Windows no aceptó el cambio. Cámbialo a mano: Panel de control → Opciones de energía → «Elegir la acción de cerrar la tapa» → No hacer nada.", r.ready ? "" : "crit");
+      return r;
+    } catch (e) { toast("No se pudo: el servicio local no responde (" + e.message + "). Usa «Configurar energia» del paquete de instalación.", "crit"); return null; }
+  }
+  async function renderLidPanel() {
+    const p = $("#lidPanel .panel-body");
+    if (!p) return;
+    let r = null, err = "";
+    try { r = await window.MonThermalUI.api("GET", "/api/power/lid"); } catch (e) { err = e.message; }
+    if (!p.isConnected) return;
+    const st = r && r.settings, t = App.lidTest;
+    const row = (ok, txt) => '<div class="conn-row"><div><b>' + txt + '</b></div><span class="chip ' + (ok == null ? "" : ok ? "ok" : "crit") + '">' + (ok == null ? "No se pudo leer" : ok ? "Listo" : "Falta") + "</span></div>";
+    p.innerHTML = '<p class="muted-text">Con la tapa cerrada la pantalla se apaga y gasta menos, pero el computador sigue encendido y la app sigue leyendo con la <b>cámara USB</b>. Déjalo conectado a la corriente, con Chrome abierto y sobre una superficie dura: sobre una manta se calienta.</p>' +
+      (st ? row(st.lid && st.lid.ac === 0, "Al cerrar la tapa no se suspende") + row(st.standby && st.standby.ac === 0 && !(st.hibernate && st.hibernate.ac > 0), "No se suspende solo") +
+        '<div class="row-actions"><button class="btn primary" type="button" id="lidOn">' + (r.ready ? "Volver a aplicar" : "Dejar listo para cerrar la tapa") + "</button>" + (r.canUndo ? '<button class="btn" type="button" id="lidUndo">Deshacer</button>' : "") + "</div>"
+        : '<p class="note warn">El servicio local no responde, así que no puedo ver ni cambiar esto desde aquí. Usa el archivo <b>«Configurar energia»</b> del paquete de instalación y responde S.</p>') +
+      '<div class="conn-row"><div><b>Prueba de tapa cerrada</b><span class="muted-text" id="lidOut">' + (t ? "En curso desde las " + esc(fmtHour(t.at)) + ". Cierra la tapa unos 10 minutos, ábrela y toca «Ver resultado»." : "Comprueba que de verdad siguió leyendo: inicia la prueba, cierra la tapa unos 10 minutos y vuelve a abrirla.") + "</span></div>" +
+        '<button class="btn" type="button" id="lidTest">' + (t ? "Ver resultado" : "Iniciar prueba") + "</button></div>";
+    const on = $("#lidOn"), un = $("#lidUndo");
+    if (on) on.addEventListener("click", async () => { if (await applyLid(false)) renderLidPanel(); });
+    if (un) un.addEventListener("click", async () => { if (await applyLid(true)) renderLidPanel(); });
+    $("#lidTest").addEventListener("click", () => {
+      if (!App.lidTest) {
+        if (!App.running) return toast("Primero toca «Iniciar monitoreo».", "warn");
+        App.lidTest = { at: Date.now() };
+        return renderLidPanel();
+      }
+      const iv = L.intervalAt(App.settings, Date.now()), k = L.lidTestResult(App.cycleTimes || [], App.lidTest.at, Date.now(), iv), n1 = (x) => (Math.round(x * 10) / 10).toString().replace(".", ",");
+      const base = k.readings + " lecturas en " + n1(k.minutes) + " min; la pausa más larga fue de " + n1(k.maxGapMin) + " min. ";
+      if (k.enough) App.lidTest = null;
+      $("#lidOut").textContent = !k.enough ? "Muy pronto para saber: " + base + "Déjala cerrada más tiempo." : k.ok ? "✓ Funcionó: " + base : "✗ Se detuvo: " + base + "Revisa que arriba todo diga «Listo» y que el computador esté conectado a la corriente.";
+      if (k.enough) $("#lidTest").textContent = "Repetir prueba";
+    });
+  }
+  /** Brillo medio de lo que ve la cámara (0–255), para comprobar si la lámpara ilumina. */
+  App.sceneBrightness = () => {
+    const f = App.settings.frameSource === "camera" && App.cam.status === "active" ? grabFrame(App.sensors.find((s) => s.enabled) || App.sensors[0], {}, Date.now(), true) : null;
+    if (!f || f.error) return null;
+    let s = 0; const d = f.gray.d;
+    for (let i = 0; i < d.length; i += 7) s += d[i];
+    return s / Math.ceil(d.length / 7);
+  };
   async function pendingInputs() {
     const out = [], now = Date.now(), S = App.settings;
     const def = App.sensors.filter((s) => s.enabled && s.limitsDefault);
@@ -8290,7 +8348,7 @@
     if (al && al.alerts && !(al.alerts.email.enabled && al.alerts.email.hasPass) && !(al.alerts.telegram.enabled && al.alerts.telegram.hasToken && al.alerts.telegram.chatId)) out.push({ id: "chan", level: "warn", title: "Activa las alertas por correo o Telegram", text: "Hoy solo suenan en este computador. Falta la contraseña de aplicación de Gmail o el token del bot Bioteva_ops_bot.", btn: ["Configurar alertas", "go:datos"] });
     else if (!al) out.push({ id: "svc", level: "info", title: "El servicio local no está corriendo", text: "Sin él no hay correos, Telegram ni vigilante que reabra la app. Se instala con el paquete y necesita Node.js.", btn: null });
     if (al) {
-      try { const pw = await window.MonThermalUI.api("GET", "/api/power"); if (pw && pw.warnings && pw.warnings.length) out.unshift({ id: "power", level: "crit", title: "El computador se suspende y la app deja de leer", text: pw.warnings.join(" ") + " Ejecuta «Configurar energía» del paquete de instalación (responde S).", btn: null }); } catch (e) { /* sin dato */ }
+      try { const pw = await window.MonThermalUI.api("GET", "/api/power"); if (pw && pw.warnings && pw.warnings.length) out.unshift({ id: "power", level: "crit", title: "El computador se suspende y la app deja de leer", text: pw.warnings.join(" ") + " Se corrige con un toque.", btn: ["Dejar listo para cerrar la tapa", "lid"] }); } catch (e) { /* sin dato */ }
     }
     const day = await App.store.readingsRange(now - DAY, now);
     App.sensors.filter((s) => s.enabled).forEach((s) => {
@@ -8313,6 +8371,7 @@
       const a = b.dataset.pend;
       if (a.startsWith("go:")) return showView(a.slice(3));
       if (a === "camperm") await startCameras();
+      if (a === "lid") await applyLid(false);
       if (a === "savedir") await chooseSaveDir();
       if (a === "saveperm") { const d = await getSaveDir(); try { await d.handle.requestPermission({ mode: "readwrite" }); } catch (e) { /* cancelado */ } autoBackupCheck(); }
       renderBanners(); renderView();
@@ -8710,6 +8769,7 @@
           '<select id="dRepDay" aria-label="Día del reporte"><option value="0">Hoy</option><option value="1">Ayer</option><option value="2">Hace 2 días</option></select><button class="btn" type="button" id="dRep">Descargar reporte</button></div>' +
         (vh.length ? '<div class="conn-row"><div><b>Historial de versiones</b><span class="muted-text">' + vh.map((x) => esc(x.v) + " el " + esc(fmtWhen(x.ts)) + " (" + esc(String(x.readings)) + " lecturas guardadas)").join(" · ") + "</span></div></div>" : "") +
       "</div></div>" +
+      '<div class="panel" id="lidPanel"><header><h2>Cerrar la tapa y seguir leyendo</h2></header><div class="panel-body col"><p class="muted-text">Consultando el computador…</p></div></div>' +
       '<div class="panel" id="alertsPanel"><header><h2>Alertas: correo, Telegram y aviso si se detiene</h2></header><div class="panel-body col"><p class="muted-text">Consultando el servicio local…</p></div></div>' +
       '<div class="panel" id="learnPanel"><header><h2>Aprendizaje de lectura de dígitos</h2></header><div class="panel-body col"></div></div>' +
       '<div class="panel" id="energyPanel"><header><h2>Consumo de energía (estimado)</h2></header><div class="panel-body col"></div></div>' +
@@ -8729,6 +8789,7 @@
           '<div class="segbtn" role="group" aria-label="Separador decimal">' + [[",", "Coma (28,3)"], [".", "Punto (28.3)"]].map((d) => '<button type="button" data-dec="' + d[0] + '" aria-pressed="' + (App.ui.decimal === d[0]) + '">' + d[1] + "</button>").join("") + "</div></div>" +
       "</div></div>";
 
+    renderLidPanel();
     $("#dXlsx").addEventListener("click", () => { const d = Number($("#dXlsxDays").value); const now = Date.now(); exportExcel(d === 1 ? L.dayBounds(L.dayKey(now)).from : now - d * DAY, now); });
     const summary = async () => {
       const now = Date.now();
@@ -9356,6 +9417,7 @@
         '</tbody></table></div><p class="form-err" hidden></p><p class="hint" style="padding:0 16px 14px">El HS105 debe estar en la misma red Wi-Fi (2,4 GHz) que este computador. Usa una IP fija (reserva DHCP en el router). El enchufe nunca se expone a internet: solo este equipo le habla por la red local. Tipo <b>simulado</b> = enchufe virtual para pruebas.</p></form>' +
 
       // enchufes adicionales (luces)
+      lampPanel() +
       plugsPanel(st ? st.plugs || [] : []) +
 
       // perfiles
@@ -9402,6 +9464,48 @@
       '<td class="row-actions"><button class="btn small" type="button" data-ptest="' + i + '">Probar</button>' +
         (p.id ? '<button class="btn small" type="button" data-pon="' + H.esc(p.id) + '">Encender</button><button class="btn small" type="button" data-poff="' + H.esc(p.id) + '">Apagar</button>' : "") + "</td></tr>";
   }
+  function lampPanel() {
+    return '<div class="panel" id="thLamp"><header><h2>Mi lámpara USB: encender y apagar sola</h2></header><div class="panel-body col">' +
+      "<p class=\"muted-text\">La app la enciende solo cuando no hay luz suficiente para leer, y la apaga después de la foto. Para eso la lámpara tiene que pasar por un enchufe TP-Link Kasa (con un cargador USB) o por un relé USB: Windows no puede cortar la corriente de un puerto USB del computador.</p>" +
+      '<div class="row-actions"><button class="btn primary" type="button" id="lampFind">Detectar mi lámpara</button></div><div id="lampOut" class="col" aria-live="polite"></div></div></div>';
+  }
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  function bindLamp() {
+    const btn = document.getElementById("lampFind"), out = document.getElementById("lampOut");
+    if (!btn) return;
+    btn.addEventListener("click", async () => {
+      btn.disabled = true; out.innerHTML = '<p class="hint">Buscando enchufes y relés…</p>';
+      try {
+        const r = await gw("GET", "/api/lamp-scan");
+        out.innerHTML = r.found.length
+          ? "<p>Toca el que tiene conectada la lámpara. Se encenderá y apagará una vez para comprobarlo:</p>" + r.found.map((f, i) => '<div class="conn-row"><div><b>' + H.esc(f.name) + '</b><span class="muted-text">' + H.esc((f.model || "") + " · " + f.host) + '</span></div><button class="btn" type="button" data-lamp="' + i + '">Usar este</button></div>').join("")
+          : '<p class="note warn"><b>No encontré nada que pueda apagar la lámpara.</b> Si está conectada directo al computador, alumbra pero siempre recibe corriente. Conecta la lámpara a un cargador USB, el cargador a un enchufe TP-Link Kasa en la misma red Wi-Fi, y vuelve a tocar «Detectar mi lámpara». Los Tapo aún no son compatibles.</p>';
+        out.querySelectorAll("[data-lamp]").forEach((b) => b.addEventListener("click", () => useLamp(r.found[Number(b.dataset.lamp)], out)));
+      } catch (e) { out.innerHTML = '<p class="note warn">El servicio local no responde: ' + H.esc(e.message) + ". Ábrelo con el acceso directo BioTeva Monitor del escritorio (necesita Node.js).</p>"; }
+      btn.disabled = false;
+    });
+  }
+  /** Guarda la lámpara como «solo si no se puede leer» y comprueba con la cámara que ilumina. */
+  async function useLamp(f, out) {
+    out.innerHTML = '<p class="hint">Probando: se apaga, se enciende y se vuelve a apagar…</p>';
+    try {
+      const cur = ((S.status && S.status.plugs) || []).map((p) => { const q = Object.assign({}, p); delete q.state; delete q.lit; return q; });
+      let p = cur.find((x) => (x.type || "hs105") === f.type && x.host === f.host);
+      if (!p) cur.push((p = { id: "lampara-" + Date.now().toString(36), type: f.type, host: f.host, name: "Lámpara para leer", schedule: { on: "", off: "" }, lightFrom: "", lightTo: "", leadSec: 5 }));
+      Object.assign(p, { enabled: true, readingLight: true, lightMode: "auto" });
+      S.status = await gw("PUT", "/api/config", { plugs: cur });
+      const set = async (on) => { const r = await gw("POST", "/api/plug/" + p.id, { on }); if (!r.ok) throw new Error("el enchufe no obedeció"); };
+      await set(false); await wait(3000); const dark = App.sceneBrightness();
+      await set(true); await wait(4000); const lit = App.sceneBrightness();
+      await set(false);
+      const seen = dark != null && lit != null;
+      const msg = !seen ? "Quedó guardada. No pude comprobar la luz porque la cámara no está encendida: mira si la lámpara prendió y se apagó."
+        : lit - dark >= 8 ? "✓ Funciona: al encenderla, la imagen de la cámara pasó de " + Math.round(dark) + " a " + Math.round(lit) + " de brillo (sobre 255)."
+        : "Quedó guardada, pero la cámara no notó la luz (" + Math.round(dark) + " → " + Math.round(lit) + "). De día es normal: repite de noche. Si la viste apagada, tal vez no prende sola al recibir corriente.";
+      await render();
+      document.getElementById("lampOut").innerHTML = '<p class="note' + (seen && lit - dark >= 8 ? "" : " warn") + '">' + H.esc(msg) + "</p><p class=\"hint\">Desde ahora se enciende solo cuando no se pueda leer. Para limitarla a unas horas (p. ej. 18:00 a 06:00), escríbelas abajo en «Lámpara para leer».</p>";
+    } catch (e) { out.innerHTML = '<p class="note warn">No se pudo: ' + H.esc(e.message) + "</p>"; }
+  }
   function plugsPanel(plugs) {
     return '<form class="panel" id="thPlugs"><header><h2>Lámpara para leer y otros enchufes</h2><div class="spacer"></div>' +
       '<button class="btn" type="button" id="thFind">Buscar enchufes en la red</button><button class="btn" type="button" id="thAddPlug">+ Enchufe</button><button class="btn primary" type="submit">Guardar</button></header>' +
@@ -9415,6 +9519,7 @@
   }
 
   function bindPlugs(plugs) {
+    bindLamp();
     const fp = document.getElementById("thPlugs");
     if (!fp) return;
     const cl = document.getElementById("comList");

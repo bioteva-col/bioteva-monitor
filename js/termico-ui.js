@@ -157,6 +157,7 @@
         '</tbody></table></div><p class="form-err" hidden></p><p class="hint" style="padding:0 16px 14px">El HS105 debe estar en la misma red Wi-Fi (2,4 GHz) que este computador. Usa una IP fija (reserva DHCP en el router). El enchufe nunca se expone a internet: solo este equipo le habla por la red local. Tipo <b>simulado</b> = enchufe virtual para pruebas.</p></form>' +
 
       // enchufes adicionales (luces)
+      lampPanel() +
       plugsPanel(st ? st.plugs || [] : []) +
 
       // perfiles
@@ -203,6 +204,48 @@
       '<td class="row-actions"><button class="btn small" type="button" data-ptest="' + i + '">Probar</button>' +
         (p.id ? '<button class="btn small" type="button" data-pon="' + H.esc(p.id) + '">Encender</button><button class="btn small" type="button" data-poff="' + H.esc(p.id) + '">Apagar</button>' : "") + "</td></tr>";
   }
+  function lampPanel() {
+    return '<div class="panel" id="thLamp"><header><h2>Mi lámpara USB: encender y apagar sola</h2></header><div class="panel-body col">' +
+      "<p class=\"muted-text\">La app la enciende solo cuando no hay luz suficiente para leer, y la apaga después de la foto. Para eso la lámpara tiene que pasar por un enchufe TP-Link Kasa (con un cargador USB) o por un relé USB: Windows no puede cortar la corriente de un puerto USB del computador.</p>" +
+      '<div class="row-actions"><button class="btn primary" type="button" id="lampFind">Detectar mi lámpara</button></div><div id="lampOut" class="col" aria-live="polite"></div></div></div>';
+  }
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  function bindLamp() {
+    const btn = document.getElementById("lampFind"), out = document.getElementById("lampOut");
+    if (!btn) return;
+    btn.addEventListener("click", async () => {
+      btn.disabled = true; out.innerHTML = '<p class="hint">Buscando enchufes y relés…</p>';
+      try {
+        const r = await gw("GET", "/api/lamp-scan");
+        out.innerHTML = r.found.length
+          ? "<p>Toca el que tiene conectada la lámpara. Se encenderá y apagará una vez para comprobarlo:</p>" + r.found.map((f, i) => '<div class="conn-row"><div><b>' + H.esc(f.name) + '</b><span class="muted-text">' + H.esc((f.model || "") + " · " + f.host) + '</span></div><button class="btn" type="button" data-lamp="' + i + '">Usar este</button></div>').join("")
+          : '<p class="note warn"><b>No encontré nada que pueda apagar la lámpara.</b> Si está conectada directo al computador, alumbra pero siempre recibe corriente. Conecta la lámpara a un cargador USB, el cargador a un enchufe TP-Link Kasa en la misma red Wi-Fi, y vuelve a tocar «Detectar mi lámpara». Los Tapo aún no son compatibles.</p>';
+        out.querySelectorAll("[data-lamp]").forEach((b) => b.addEventListener("click", () => useLamp(r.found[Number(b.dataset.lamp)], out)));
+      } catch (e) { out.innerHTML = '<p class="note warn">El servicio local no responde: ' + H.esc(e.message) + ". Ábrelo con el acceso directo BioTeva Monitor del escritorio (necesita Node.js).</p>"; }
+      btn.disabled = false;
+    });
+  }
+  /** Guarda la lámpara como «solo si no se puede leer» y comprueba con la cámara que ilumina. */
+  async function useLamp(f, out) {
+    out.innerHTML = '<p class="hint">Probando: se apaga, se enciende y se vuelve a apagar…</p>';
+    try {
+      const cur = ((S.status && S.status.plugs) || []).map((p) => { const q = Object.assign({}, p); delete q.state; delete q.lit; return q; });
+      let p = cur.find((x) => (x.type || "hs105") === f.type && x.host === f.host);
+      if (!p) cur.push((p = { id: "lampara-" + Date.now().toString(36), type: f.type, host: f.host, name: "Lámpara para leer", schedule: { on: "", off: "" }, lightFrom: "", lightTo: "", leadSec: 5 }));
+      Object.assign(p, { enabled: true, readingLight: true, lightMode: "auto" });
+      S.status = await gw("PUT", "/api/config", { plugs: cur });
+      const set = async (on) => { const r = await gw("POST", "/api/plug/" + p.id, { on }); if (!r.ok) throw new Error("el enchufe no obedeció"); };
+      await set(false); await wait(3000); const dark = App.sceneBrightness();
+      await set(true); await wait(4000); const lit = App.sceneBrightness();
+      await set(false);
+      const seen = dark != null && lit != null;
+      const msg = !seen ? "Quedó guardada. No pude comprobar la luz porque la cámara no está encendida: mira si la lámpara prendió y se apagó."
+        : lit - dark >= 8 ? "✓ Funciona: al encenderla, la imagen de la cámara pasó de " + Math.round(dark) + " a " + Math.round(lit) + " de brillo (sobre 255)."
+        : "Quedó guardada, pero la cámara no notó la luz (" + Math.round(dark) + " → " + Math.round(lit) + "). De día es normal: repite de noche. Si la viste apagada, tal vez no prende sola al recibir corriente.";
+      await render();
+      document.getElementById("lampOut").innerHTML = '<p class="note' + (seen && lit - dark >= 8 ? "" : " warn") + '">' + H.esc(msg) + "</p><p class=\"hint\">Desde ahora se enciende solo cuando no se pueda leer. Para limitarla a unas horas (p. ej. 18:00 a 06:00), escríbelas abajo en «Lámpara para leer».</p>";
+    } catch (e) { out.innerHTML = '<p class="note warn">No se pudo: ' + H.esc(e.message) + "</p>"; }
+  }
   function plugsPanel(plugs) {
     return '<form class="panel" id="thPlugs"><header><h2>Lámpara para leer y otros enchufes</h2><div class="spacer"></div>' +
       '<button class="btn" type="button" id="thFind">Buscar enchufes en la red</button><button class="btn" type="button" id="thAddPlug">+ Enchufe</button><button class="btn primary" type="submit">Guardar</button></header>' +
@@ -216,6 +259,7 @@
   }
 
   function bindPlugs(plugs) {
+    bindLamp();
     const fp = document.getElementById("thPlugs");
     if (!fp) return;
     const cl = document.getElementById("comList");

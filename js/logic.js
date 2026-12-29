@@ -166,6 +166,14 @@
     if (cap.referenceDiffScore != null && cap.referenceDiffScore >= S.notDetectedRefDiff) return false;
     return !!(f && f.text && f.confidence >= (S.minConfidence == null ? 70 : S.minConfidence));
   }
+  /** Prueba de tapa cerrada: ¿siguió leyendo sin pausas largas entre from y to? times = hora de cada lectura. */
+  function lidTestResult(times, from, to, intervalSec) {
+    var ts = times.filter(function (t) { return t >= from && t <= to; }).sort(function (a, b) { return a - b; });
+    var pts = [from].concat(ts, [to]), gap = 0;
+    for (var i = 1; i < pts.length; i++) gap = Math.max(gap, pts[i] - pts[i - 1]);
+    var limit = Math.max(3 * intervalSec * 1000, 2 * 60000);
+    return { minutes: (to - from) / 60000, readings: ts.length, maxGapMin: gap / 60000, enough: to - from >= Math.max(3 * 60000, 2 * intervalSec * 1000), ok: ts.length > 0 && gap <= limit };
+  }
   var LIGHT_RETRY_MS = 30 * 60000;
   /** ¿Encender la lámpara? Solo si algún sensor no se lee, y no si las 2 últimas veces encenderla no sirvió (se reintenta a los 30 min). */
   function lightNeeded(mem, unread, now) {
@@ -1448,6 +1456,7 @@
     intervalAt: intervalAt,
     readableCapture: readableCapture,
     lightNeeded: lightNeeded,
+    lidTestResult: lidTestResult,
     lightResult: lightResult,
     DEFAULT_LIMITS: DEFAULT_LIMITS,
     STORE_OPTIONS: STORE_OPTIONS,
