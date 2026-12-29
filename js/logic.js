@@ -156,9 +156,27 @@
     return a < b ? n >= a && n < b : n >= a || n < b;
   }
   /** Intervalo de lectura (s) que rige a esa hora: el de noche dentro de la franja, si no el de día. */
-  function intervalAt(S, ts) { return S.nightIntervalSec && inWindowHM(S.nightFrom, S.nightTo, ts) ? S.nightIntervalSec : S.intervalSec; }
+  // lightHoldSec: mientras haya que encender la lámpara para poder leer, las lecturas se espacian (lo pone la app, no la persona).
+  function intervalAt(S, ts) { return Math.max(S.nightIntervalSec && inWindowHM(S.nightFrom, S.nightTo, ts) ? S.nightIntervalSec : S.intervalSec, S.lightHoldSec || 0); }
+  /** ¿La lectura sirve sin más luz? El valor principal del sensor se lee con la confianza mínima. */
+  function readableCapture(cap, sensor, S) {
+    var f = cap && cap.fields && cap.fields[controlKey(sensor)];
+    if (!cap || cap.captureStatus === "camera_error") return false;
+    if (cap.contrast != null && cap.contrast < S.minContrast) return false; // processCycle la descartaría por «pantalla sin contraste»
+    if (cap.referenceDiffScore != null && cap.referenceDiffScore >= S.notDetectedRefDiff) return false;
+    return !!(f && f.text && f.confidence >= (S.minConfidence == null ? 70 : S.minConfidence));
+  }
+  var LIGHT_RETRY_MS = 30 * 60000;
+  /** ¿Encender la lámpara? Solo si algún sensor no se lee, y no si las 2 últimas veces encenderla no sirvió (se reintenta a los 30 min). */
+  function lightNeeded(mem, unread, now) {
+    return unread > 0 && !(mem && mem.fails >= 2 && now - mem.failAt < LIGHT_RETRY_MS);
+  }
+  /** Anota si la lámpara ayudó: sensores sin leer antes y después de encenderla. */
+  function lightResult(mem, before, after, now) {
+    return after < before ? { fails: 0, failAt: 0 } : { fails: Math.min(2, ((mem && mem.fails) || 0) + 1), failAt: now };
+  }
   /** El mayor de los dos intervalos: para no confundir el cambio día/noche con un hueco sin datos. */
-  function maxIntervalSec(S) { return Math.max(S.intervalSec || 60, S.nightIntervalSec || 0); }
+  function maxIntervalSec(S) { return Math.max(S.intervalSec || 60, S.nightIntervalSec || 0, S.lightHoldSec || 0); }
 
   function HTC2_FIELDS() {
     return {
@@ -1428,6 +1446,9 @@
 
   root.MonLogic = {
     intervalAt: intervalAt,
+    readableCapture: readableCapture,
+    lightNeeded: lightNeeded,
+    lightResult: lightResult,
     DEFAULT_LIMITS: DEFAULT_LIMITS,
     STORE_OPTIONS: STORE_OPTIONS,
     CHART_STEPS: CHART_STEPS,

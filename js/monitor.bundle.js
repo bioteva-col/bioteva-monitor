@@ -2993,9 +2993,27 @@
     return a < b ? n >= a && n < b : n >= a || n < b;
   }
   /** Intervalo de lectura (s) que rige a esa hora: el de noche dentro de la franja, si no el de día. */
-  function intervalAt(S, ts) { return S.nightIntervalSec && inWindowHM(S.nightFrom, S.nightTo, ts) ? S.nightIntervalSec : S.intervalSec; }
+  // lightHoldSec: mientras haya que encender la lámpara para poder leer, las lecturas se espacian (lo pone la app, no la persona).
+  function intervalAt(S, ts) { return Math.max(S.nightIntervalSec && inWindowHM(S.nightFrom, S.nightTo, ts) ? S.nightIntervalSec : S.intervalSec, S.lightHoldSec || 0); }
+  /** ¿La lectura sirve sin más luz? El valor principal del sensor se lee con la confianza mínima. */
+  function readableCapture(cap, sensor, S) {
+    var f = cap && cap.fields && cap.fields[controlKey(sensor)];
+    if (!cap || cap.captureStatus === "camera_error") return false;
+    if (cap.contrast != null && cap.contrast < S.minContrast) return false; // processCycle la descartaría por «pantalla sin contraste»
+    if (cap.referenceDiffScore != null && cap.referenceDiffScore >= S.notDetectedRefDiff) return false;
+    return !!(f && f.text && f.confidence >= (S.minConfidence == null ? 70 : S.minConfidence));
+  }
+  var LIGHT_RETRY_MS = 30 * 60000;
+  /** ¿Encender la lámpara? Solo si algún sensor no se lee, y no si las 2 últimas veces encenderla no sirvió (se reintenta a los 30 min). */
+  function lightNeeded(mem, unread, now) {
+    return unread > 0 && !(mem && mem.fails >= 2 && now - mem.failAt < LIGHT_RETRY_MS);
+  }
+  /** Anota si la lámpara ayudó: sensores sin leer antes y después de encenderla. */
+  function lightResult(mem, before, after, now) {
+    return after < before ? { fails: 0, failAt: 0 } : { fails: Math.min(2, ((mem && mem.fails) || 0) + 1), failAt: now };
+  }
   /** El mayor de los dos intervalos: para no confundir el cambio día/noche con un hueco sin datos. */
-  function maxIntervalSec(S) { return Math.max(S.intervalSec || 60, S.nightIntervalSec || 0); }
+  function maxIntervalSec(S) { return Math.max(S.intervalSec || 60, S.nightIntervalSec || 0, S.lightHoldSec || 0); }
 
   function HTC2_FIELDS() {
     return {
@@ -4265,6 +4283,9 @@
 
   root.MonLogic = {
     intervalAt: intervalAt,
+    readableCapture: readableCapture,
+    lightNeeded: lightNeeded,
+    lightResult: lightResult,
     DEFAULT_LIMITS: DEFAULT_LIMITS,
     STORE_OPTIONS: STORE_OPTIONS,
     CHART_STEPS: CHART_STEPS,
@@ -5569,7 +5590,7 @@
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
   }
   // Versión de la app (cámbiala junto con VERSION de sw.js al publicar).
-  const APP_VERSION = "v28", APP_DATE = "28-dic-2026";
+  const APP_VERSION = "v29", APP_DATE = "29-dic-2026";
   const BACKUP_URL = "http://127.0.0.1:4479/api/backup";
   const u8ToB64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
   /**
@@ -6449,7 +6470,8 @@
   async function runCycle(reason) {
     if (App.busy) return;
     App.busy = true;
-    const now = Date.now(), S = App.settings, cache = {}, results = [];
+    const now = Date.now(), S = App.settings, results = [];
+    let cache = {};
     try {
       const active = App.sensors.filter((s) => s.enabled);
       if (S.frameSource === "camera" && App.cam.status !== "active") {
@@ -6461,7 +6483,26 @@
         const lead = await window.MonThermalUI.readingLight(true);
         if (lead) { App.lightOn = true; await sleep(Math.min(lead, 60000)); }
       }
-      const frames = new Map(active.map((s) => [s.id, grabFrame(s, cache, now, true)]));
+      let frames = new Map(active.map((s) => [s.id, grabFrame(s, cache, now, true)]));
+      // lámpara «solo si no se puede leer»: primero se intenta sin ella; si falta luz, se enciende, se repite la foto y se apaga
+      let hold = 0;
+      if (S.frameSource === "camera" && window.MonThermalUI && window.MonThermalUI.lightOnDemand && window.MonThermalUI.lightOnDemand()) {
+        const unread = () => active.filter((s) => { const f = frames.get(s.id); return f && !f.error && !L.readableCapture(analyzeSensor(s, f.gray, null, false, true).capture, s, S); }).length;
+        const before = unread();
+        if (L.lightNeeded(App.lightMem, before, now)) {
+          const lead = await window.MonThermalUI.readingLight(true, true);
+          if (lead) {
+            App.lightOn = true;
+            await sleep(Math.min(lead, 60000));
+            cache = {};
+            frames = new Map(active.map((s) => [s.id, grabFrame(s, cache, now, true)]));
+            App.lightMem = L.lightResult(App.lightMem, before, unread(), now);
+            if (!App.lightMem.fails) hold = window.MonThermalUI.heatingActive() ? 120 : 240; // la calefacción necesita datos de menos de 3 min
+            else if (App.lightMem.fails === 2) logProblem("luz", "Se encendió la lámpara y aun así no se pudo leer. Se vuelve a intentar en 30 min: revisa que la lámpara encienda y apunte a los sensores sin reflejo.");
+          }
+        }
+      }
+      S.lightHoldSec = hold;
       trackFrames((s) => frames.get(s.id));
       // fotogramas extra para votar (solo cámara: una imagen fija o la simulación no cambian)
       const extra = new Map(active.map((s) => [s.id, []]));
@@ -7092,7 +7133,7 @@
       "</div></div>";
     const srcTxt = { camera: { active: "Cámara activa", starting: "Encendiendo la cámara…", error: "La cámara no responde", off: "Cámara apagada", standby: "Cámara en reposo (ahorro de energía)" }[App.cam.status] || "Cámara apagada", image: "Imagen de prueba", simulation: "Simulación (datos de prueba)" }[S.frameSource];
     const camHtml = '<div class="panel"><header><h2>Cámara</h2></header><div class="panel-body"><div class="cam-mini"><canvas id="dashPreview" width="1280" height="720" aria-label="Vista previa de la cámara"></canvas>' +
-      '<div class="col" style="gap:6px"><b>' + esc(srcTxt) + '</b><span class="muted-text">Lee cada ' + esc(intervalLabel(L.intervalAt(S, now))) + (S.nightIntervalSec && S.nightIntervalSec !== S.intervalSec ? " (" + (L.inWindowHM(S.nightFrom, S.nightTo, now) ? "horario de noche" : "horario de día") + ")" : "") + ' · próxima: <b id="dashNext">' + esc(App.running ? nextIn() || "ahora" : "detenido") + "</b></span>" +
+      '<div class="col" style="gap:6px"><b>' + esc(srcTxt) + '</b><span class="muted-text">Lee cada ' + esc(intervalLabel(L.intervalAt(S, now))) + (S.nightIntervalSec && S.nightIntervalSec !== S.intervalSec ? " (" + (L.inWindowHM(S.nightFrom, S.nightTo, now) ? "horario de noche" : "horario de día") + ")" : "") + (S.lightHoldSec ? " · con la lámpara, porque sin ella no se alcanza a leer" : "") + ' · próxima: <b id="dashNext">' + esc(App.running ? nextIn() || "ahora" : "detenido") + "</b></span>" +
       '<div class="row-actions"><button class="btn small" type="button" id="dashNow">Leer ahora</button><a class="btn ghost small" href="#calibracion" data-go="calibracion">Calibrar</a></div></div></div></div></div>';
 
     // redibujo sin saltos: se conserva la altura y el desplazamiento mientras se reemplaza el contenido
@@ -8630,7 +8671,7 @@
         items.map((x, i) => "<tr><td>" + esc(x[0]) + "</td><td>" + fmt(x[1], x[1] < 0.01 ? 4 : 1) + "</td><td>" + fmt(x[2], 2) + "</td><td>" + fmt(wh[i], 1) + "</td></tr>").join("") +
         "<tr><th>Total</th><th></th><th></th><th>" + fmt(tot, 0) + " Wh = " + fmt(tot / 1000, 2) + " kWh/día · " + fmt((tot * 30) / 1000, 1) + " kWh/mes" + (Number(E.tariff) > 0 ? " · ≈ $" + Math.round((tot * 30 * Number(E.tariff)) / 1000).toLocaleString("es-CO") + "/mes" : "") + "</th></tr>" +
       "</tbody></table></div>" +
-      '<p class="hint">Lo que más pesa es el <b>computador encendido</b> todo el día. Para gastar menos sin dejar de vigilar: deja que la pantalla se apague (la app sigue leyendo), usa un portátil (≈ 8–15 W) en vez de un computador de escritorio (≈ 40–80 W), y enciende la lámpara solo durante la lectura (enchufe TP-Link con «luz de lectura»). Son <b>estimaciones típicas</b>: cámbialas por lo que mida un medidor de enchufe.</p>' +
+      '<p class="hint">Lo que más pesa es el <b>computador encendido</b> todo el día. Para gastar menos sin dejar de vigilar: deja que la pantalla se apague (la app sigue leyendo), usa un portátil (≈ 8–15 W) en vez de un computador de escritorio (≈ 40–80 W), y enciende la lámpara solo cuando no se pueda leer (Control térmico → «Lámpara para leer»). Son <b>estimaciones típicas</b>: cámbialas por lo que mida un medidor de enchufe.</p>' +
       '<div class="grid-form">' + num("pcW", E.pcW, 1, "Computador, pantalla apagada (W)") + num("screenW", E.screenW, 1, "Pantalla (W)") + num("screenH", E.screenH, 0.5, "Horas de pantalla al día") +
         num("camW", E.camW, 0.1, "Cámara USB (W)") + num("camSec", E.camSec, 1, "Segundos de cámara por lectura") + num("lampW", E.lampW, 0.5, "Lámpara (W)") + num("lampSec", E.lampSec, 1, "Segundos de lámpara por lectura") +
         num("tariff", E.tariff, 1, "Tarifa ($ por kWh, opcional)") + "</div>" +
@@ -8999,6 +9040,7 @@
     App.migrateLayout = !saved || (saved.cfgV || 0) < 8;
     if (saved) saved.cfgV = 8;
     App.settings = L.validateSettings(saved || {}).value;
+    App.settings.lightHoldSec = 0;
     if (App.migrateLayout) {
       // la distribución que la persona ya ajustó pasa a ser la plantilla del sensor: desde ahora se mueve en bloque
       App.sensors.forEach((s) => { if (s.calibration && s.calibration.fixedLayout == null) { s.calibration.fixedLayout = true; s.calibration.layoutBase = clone(s.calibration.fields); s.calibration.layoutAdj = { dx: 0, dy: 0, s: 1 }; } });
@@ -9354,21 +9396,21 @@
       '<td><select data-f="type">' + [["hs105", "TP-Link Kasa"], ["relay", "Relé USB (COM)"], ["ykush", "Hub USB YKUSH"], ["sim", "Simulado"]].map((o) => '<option value="' + o[0] + '"' + ((p.type || "hs105") === o[0] ? " selected" : "") + ">" + o[1] + "</option>").join("") + "</select></td>" +
       '<td><input data-f="host" value="' + H.esc(p.host || "") + '" placeholder="IP · COM3 · 1" title="Kasa: IP del enchufe · Relé USB: puerto COM (p. ej. COM3) · Hub YKUSH: puerto 1, 2 o 3" style="width:120px"></td>' +
       "<td>" + t("on", sch.on, "18:00") + " a " + t("off", sch.off, "06:00") + "</td>" +
-      '<td><label><input type="checkbox" data-f="readingLight"' + (p.readingLight ? " checked" : "") + "> sí</label> " + t("lightFrom", p.lightFrom, "18:00") + " a " + t("lightTo", p.lightTo, "06:00") +
+      '<td><select data-f="light" aria-label="Lámpara para leer">' + [["", "No"], ["auto", "Solo si no se puede leer"], ["franja", "En cada lectura"]].map((o) => '<option value="' + o[0] + '"' + ((p.readingLight ? p.lightMode || "franja" : "") === o[0] ? " selected" : "") + ">" + o[1] + "</option>").join("") + "</select> " + t("lightFrom", p.lightFrom, "18:00") + " a " + t("lightTo", p.lightTo, "06:00") +
         ' · espera <input data-f="leadSec" type="number" min="1" max="60" value="' + H.esc(p.leadSec || 5) + '" style="width:50px"> s</td>' +
       '<td><span class="chip ' + ui[1] + '">' + ui[0] + "</span></td>" +
       '<td class="row-actions"><button class="btn small" type="button" data-ptest="' + i + '">Probar</button>' +
         (p.id ? '<button class="btn small" type="button" data-pon="' + H.esc(p.id) + '">Encender</button><button class="btn small" type="button" data-poff="' + H.esc(p.id) + '">Apagar</button>' : "") + "</td></tr>";
   }
   function plugsPanel(plugs) {
-    return '<form class="panel" id="thPlugs"><header><h2>Enchufes TP-Link adicionales (luces, lámparas)</h2><div class="spacer"></div>' +
+    return '<form class="panel" id="thPlugs"><header><h2>Lámpara para leer y otros enchufes</h2><div class="spacer"></div>' +
       '<button class="btn" type="button" id="thFind">Buscar enchufes en la red</button><button class="btn" type="button" id="thAddPlug">+ Enchufe</button><button class="btn primary" type="submit">Guardar</button></header>' +
       '<div id="thFound"></div>' +
-      '<div class="table-scroll"><table class="compact"><thead><tr><th>Activo</th><th>Nombre</th><th>Tipo</th><th>IP</th><th>Horario (enciende a apaga)</th><th>Luz para leer los sensores (franja)</th><th>Estado</th><th></th></tr></thead><tbody>' +
+      '<div class="table-scroll"><table class="compact"><thead><tr><th>Activo</th><th>Nombre</th><th>Tipo</th><th>IP o puerto</th><th>Horario (enciende a apaga)</th><th>Lámpara para leer (franja opcional)</th><th>Estado</th><th></th></tr></thead><tbody>' +
       plugs.map(plugRow).join("") +
       '</tbody></table></div><p class="form-err" hidden></p><p class="hint" style="padding:0 16px 14px">' +
       "<b>Horario</b>: el enchufe se enciende y se apaga solo a esas horas (déjalo vacío si no lo quieres). " +
-      "<b>Luz para leer los sensores</b>: en cada lectura la app enciende esta luz, espera los segundos indicados, toma las fotos y la vuelve a apagar; solo dentro de la franja (p. ej. 18:00 a 06:00, de noche). Si ya estaba encendida, no la toca. Si la app se cierra con la luz encendida, se apaga sola a los 10 minutos. " +
+      "<b>Lámpara para leer → Solo si no se puede leer</b> (recomendado): la app intenta leer sin lámpara; si no alcanza a ver los números, la enciende, espera los segundos indicados, toma las fotos y la apaga. De día queda apagada. Mientras la necesite, lee cada 4 min (cada 2 min si controla calefacción) para no prenderla y apagarla sin parar. Si encenderla no ayuda, espera 30 min antes de volver a probar. <b>En cada lectura</b>: la enciende siempre dentro de la franja. Deja la franja vacía para permitirla a cualquier hora, o pon p. ej. 18:00 a 06:00. Si ya estaba encendida, no la toca. Si la app se cierra con la luz encendida, se apaga sola a los 10 minutos. " +
       "Funciona con enchufes TP-Link <b>Kasa</b> (HS100, HS103, HS105, HS110, KP105, KP115…) en la misma red Wi-Fi 2,4 GHz. Los enchufes <b>Tapo</b> (P100, P105, P110) usan otro protocolo y aún no son compatibles. <b>Lámpara USB:</b> un puerto USB normal del computador no se puede apagar por software; conéctala a un <b>relé USB</b> tipo LCUS-1 (chip CH340, se ve como puerto COM; en «IP / puerto» escribe p. ej. COM3) o a un <b>hub YKUSH</b> (puerto 1–3, necesita el programa ykushcmd del fabricante), o usa un enchufe Kasa con un cargador USB. <button class=\"btn small\" type=\"button\" id=\"comList\">Ver puertos COM</button> <span id=\"comOut\" class=\"muted-text\"></span> Las lámparas de calor de cada caja se configuran arriba, en «Cajas, sensores y enchufes».</p></form>";
   }
 
@@ -9384,7 +9426,7 @@
     const collect = () => [...fp.querySelectorAll("tbody tr")].map((tr, k) => {
       const g = (f) => tr.querySelector('[data-f="' + f + '"]'), prev = plugs[Number(tr.dataset.i)] || {};
       return { id: prev.id || "enchufe-" + Date.now().toString(36) + k, name: g("name").value.trim() || "Enchufe " + (k + 1), enabled: g("enabled").checked, type: g("type").value, host: g("host").value.trim(),
-        schedule: { on: g("on").value.trim(), off: g("off").value.trim() }, readingLight: g("readingLight").checked, lightFrom: g("lightFrom").value.trim(), lightTo: g("lightTo").value.trim(), leadSec: Number(g("leadSec").value) || 5 };
+        schedule: { on: g("on").value.trim(), off: g("off").value.trim() }, readingLight: !!g("light").value, lightMode: g("light").value || undefined, lightFrom: g("lightFrom").value.trim(), lightTo: g("lightTo").value.trim(), leadSec: Number(g("leadSec").value) || 5 };
     });
     const addRow = (p) => { const list = collect(); fp.querySelector("tbody").insertAdjacentHTML("beforeend", plugRow(p, list.length)); };
     fp.addEventListener("submit", async (ev) => {
@@ -9533,16 +9575,21 @@
   }
 
   /** Antes de las fotos: enciende las «luces de lectura» (si las hay y es su franja). Devuelve ms de espera, o 0. */
-  async function readingLight(on) {
+  const lights = (mode) => ((S.status && S.status.plugs) || []).filter((p) => p.enabled && p.readingLight && (p.lightMode === "auto") === (mode === "auto"));
+  /** ¿Hay una lámpara configurada como «solo si no se puede leer»? */
+  function lightOnDemand() { return S.online !== false && lights("auto").length > 0; }
+  /** ¿Alguna caja calienta con un enchufe real? (el termostato exige lecturas recientes) */
+  function heatingActive() { return ((S.status && S.status.boxes) || []).some((b) => b.enabled !== false && b.heater && b.heater.type && b.heater.type !== "sim"); }
+  async function readingLight(on, need) {
     if (S.online === false && Date.now() - S.lastPoll < 30000) return 0;
-    if (on && S.status && !(S.status.plugs || []).some((p) => p.enabled && p.readingLight)) return 0;
-    try { const r = await gw("POST", "/api/reading-light", { on: !!on }); return on ? r.leadMs || 0 : 0; }
+    if (on && S.status && !lights(need ? "auto" : "franja").length) return 0;
+    try { const r = await gw("POST", "/api/reading-light", { on: !!on, need: !!need }); return on ? r.leadMs || 0 : 0; }
     catch (e) { return 0; }
   }
 
   window.MonThermalUI = {
     attach(app, helpers) { App = app; H = helpers; },
-    poll, onCycle, render, dashboardHtml, bindModeButtons, readingLight,
+    poll, onCycle, render, dashboardHtml, bindModeButtons, readingLight, lightOnDemand, heatingActive,
     api: (method, path, body) => gw(method, path, body),
     getStatus: () => (S.online ? S.status : null),
     get online() { return S.online; },

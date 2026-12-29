@@ -113,7 +113,7 @@
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
   }
   // Versión de la app (cámbiala junto con VERSION de sw.js al publicar).
-  const APP_VERSION = "v28", APP_DATE = "28-dic-2026";
+  const APP_VERSION = "v29", APP_DATE = "29-dic-2026";
   const BACKUP_URL = "http://127.0.0.1:4479/api/backup";
   const u8ToB64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
   /**
@@ -993,7 +993,8 @@
   async function runCycle(reason) {
     if (App.busy) return;
     App.busy = true;
-    const now = Date.now(), S = App.settings, cache = {}, results = [];
+    const now = Date.now(), S = App.settings, results = [];
+    let cache = {};
     try {
       const active = App.sensors.filter((s) => s.enabled);
       if (S.frameSource === "camera" && App.cam.status !== "active") {
@@ -1005,7 +1006,26 @@
         const lead = await window.MonThermalUI.readingLight(true);
         if (lead) { App.lightOn = true; await sleep(Math.min(lead, 60000)); }
       }
-      const frames = new Map(active.map((s) => [s.id, grabFrame(s, cache, now, true)]));
+      let frames = new Map(active.map((s) => [s.id, grabFrame(s, cache, now, true)]));
+      // lámpara «solo si no se puede leer»: primero se intenta sin ella; si falta luz, se enciende, se repite la foto y se apaga
+      let hold = 0;
+      if (S.frameSource === "camera" && window.MonThermalUI && window.MonThermalUI.lightOnDemand && window.MonThermalUI.lightOnDemand()) {
+        const unread = () => active.filter((s) => { const f = frames.get(s.id); return f && !f.error && !L.readableCapture(analyzeSensor(s, f.gray, null, false, true).capture, s, S); }).length;
+        const before = unread();
+        if (L.lightNeeded(App.lightMem, before, now)) {
+          const lead = await window.MonThermalUI.readingLight(true, true);
+          if (lead) {
+            App.lightOn = true;
+            await sleep(Math.min(lead, 60000));
+            cache = {};
+            frames = new Map(active.map((s) => [s.id, grabFrame(s, cache, now, true)]));
+            App.lightMem = L.lightResult(App.lightMem, before, unread(), now);
+            if (!App.lightMem.fails) hold = window.MonThermalUI.heatingActive() ? 120 : 240; // la calefacción necesita datos de menos de 3 min
+            else if (App.lightMem.fails === 2) logProblem("luz", "Se encendió la lámpara y aun así no se pudo leer. Se vuelve a intentar en 30 min: revisa que la lámpara encienda y apunte a los sensores sin reflejo.");
+          }
+        }
+      }
+      S.lightHoldSec = hold;
       trackFrames((s) => frames.get(s.id));
       // fotogramas extra para votar (solo cámara: una imagen fija o la simulación no cambian)
       const extra = new Map(active.map((s) => [s.id, []]));
@@ -1636,7 +1656,7 @@
       "</div></div>";
     const srcTxt = { camera: { active: "Cámara activa", starting: "Encendiendo la cámara…", error: "La cámara no responde", off: "Cámara apagada", standby: "Cámara en reposo (ahorro de energía)" }[App.cam.status] || "Cámara apagada", image: "Imagen de prueba", simulation: "Simulación (datos de prueba)" }[S.frameSource];
     const camHtml = '<div class="panel"><header><h2>Cámara</h2></header><div class="panel-body"><div class="cam-mini"><canvas id="dashPreview" width="1280" height="720" aria-label="Vista previa de la cámara"></canvas>' +
-      '<div class="col" style="gap:6px"><b>' + esc(srcTxt) + '</b><span class="muted-text">Lee cada ' + esc(intervalLabel(L.intervalAt(S, now))) + (S.nightIntervalSec && S.nightIntervalSec !== S.intervalSec ? " (" + (L.inWindowHM(S.nightFrom, S.nightTo, now) ? "horario de noche" : "horario de día") + ")" : "") + ' · próxima: <b id="dashNext">' + esc(App.running ? nextIn() || "ahora" : "detenido") + "</b></span>" +
+      '<div class="col" style="gap:6px"><b>' + esc(srcTxt) + '</b><span class="muted-text">Lee cada ' + esc(intervalLabel(L.intervalAt(S, now))) + (S.nightIntervalSec && S.nightIntervalSec !== S.intervalSec ? " (" + (L.inWindowHM(S.nightFrom, S.nightTo, now) ? "horario de noche" : "horario de día") + ")" : "") + (S.lightHoldSec ? " · con la lámpara, porque sin ella no se alcanza a leer" : "") + ' · próxima: <b id="dashNext">' + esc(App.running ? nextIn() || "ahora" : "detenido") + "</b></span>" +
       '<div class="row-actions"><button class="btn small" type="button" id="dashNow">Leer ahora</button><a class="btn ghost small" href="#calibracion" data-go="calibracion">Calibrar</a></div></div></div></div></div>';
 
     // redibujo sin saltos: se conserva la altura y el desplazamiento mientras se reemplaza el contenido
@@ -3174,7 +3194,7 @@
         items.map((x, i) => "<tr><td>" + esc(x[0]) + "</td><td>" + fmt(x[1], x[1] < 0.01 ? 4 : 1) + "</td><td>" + fmt(x[2], 2) + "</td><td>" + fmt(wh[i], 1) + "</td></tr>").join("") +
         "<tr><th>Total</th><th></th><th></th><th>" + fmt(tot, 0) + " Wh = " + fmt(tot / 1000, 2) + " kWh/día · " + fmt((tot * 30) / 1000, 1) + " kWh/mes" + (Number(E.tariff) > 0 ? " · ≈ $" + Math.round((tot * 30 * Number(E.tariff)) / 1000).toLocaleString("es-CO") + "/mes" : "") + "</th></tr>" +
       "</tbody></table></div>" +
-      '<p class="hint">Lo que más pesa es el <b>computador encendido</b> todo el día. Para gastar menos sin dejar de vigilar: deja que la pantalla se apague (la app sigue leyendo), usa un portátil (≈ 8–15 W) en vez de un computador de escritorio (≈ 40–80 W), y enciende la lámpara solo durante la lectura (enchufe TP-Link con «luz de lectura»). Son <b>estimaciones típicas</b>: cámbialas por lo que mida un medidor de enchufe.</p>' +
+      '<p class="hint">Lo que más pesa es el <b>computador encendido</b> todo el día. Para gastar menos sin dejar de vigilar: deja que la pantalla se apague (la app sigue leyendo), usa un portátil (≈ 8–15 W) en vez de un computador de escritorio (≈ 40–80 W), y enciende la lámpara solo cuando no se pueda leer (Control térmico → «Lámpara para leer»). Son <b>estimaciones típicas</b>: cámbialas por lo que mida un medidor de enchufe.</p>' +
       '<div class="grid-form">' + num("pcW", E.pcW, 1, "Computador, pantalla apagada (W)") + num("screenW", E.screenW, 1, "Pantalla (W)") + num("screenH", E.screenH, 0.5, "Horas de pantalla al día") +
         num("camW", E.camW, 0.1, "Cámara USB (W)") + num("camSec", E.camSec, 1, "Segundos de cámara por lectura") + num("lampW", E.lampW, 0.5, "Lámpara (W)") + num("lampSec", E.lampSec, 1, "Segundos de lámpara por lectura") +
         num("tariff", E.tariff, 1, "Tarifa ($ por kWh, opcional)") + "</div>" +
@@ -3543,6 +3563,7 @@
     App.migrateLayout = !saved || (saved.cfgV || 0) < 8;
     if (saved) saved.cfgV = 8;
     App.settings = L.validateSettings(saved || {}).value;
+    App.settings.lightHoldSec = 0;
     if (App.migrateLayout) {
       // la distribución que la persona ya ajustó pasa a ser la plantilla del sensor: desde ahora se mueve en bloque
       App.sensors.forEach((s) => { if (s.calibration && s.calibration.fixedLayout == null) { s.calibration.fixedLayout = true; s.calibration.layoutBase = clone(s.calibration.fields); s.calibration.layoutAdj = { dx: 0, dy: 0, s: 1 }; } });

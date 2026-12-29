@@ -197,21 +197,21 @@
       '<td><select data-f="type">' + [["hs105", "TP-Link Kasa"], ["relay", "Relé USB (COM)"], ["ykush", "Hub USB YKUSH"], ["sim", "Simulado"]].map((o) => '<option value="' + o[0] + '"' + ((p.type || "hs105") === o[0] ? " selected" : "") + ">" + o[1] + "</option>").join("") + "</select></td>" +
       '<td><input data-f="host" value="' + H.esc(p.host || "") + '" placeholder="IP · COM3 · 1" title="Kasa: IP del enchufe · Relé USB: puerto COM (p. ej. COM3) · Hub YKUSH: puerto 1, 2 o 3" style="width:120px"></td>' +
       "<td>" + t("on", sch.on, "18:00") + " a " + t("off", sch.off, "06:00") + "</td>" +
-      '<td><label><input type="checkbox" data-f="readingLight"' + (p.readingLight ? " checked" : "") + "> sí</label> " + t("lightFrom", p.lightFrom, "18:00") + " a " + t("lightTo", p.lightTo, "06:00") +
+      '<td><select data-f="light" aria-label="Lámpara para leer">' + [["", "No"], ["auto", "Solo si no se puede leer"], ["franja", "En cada lectura"]].map((o) => '<option value="' + o[0] + '"' + ((p.readingLight ? p.lightMode || "franja" : "") === o[0] ? " selected" : "") + ">" + o[1] + "</option>").join("") + "</select> " + t("lightFrom", p.lightFrom, "18:00") + " a " + t("lightTo", p.lightTo, "06:00") +
         ' · espera <input data-f="leadSec" type="number" min="1" max="60" value="' + H.esc(p.leadSec || 5) + '" style="width:50px"> s</td>' +
       '<td><span class="chip ' + ui[1] + '">' + ui[0] + "</span></td>" +
       '<td class="row-actions"><button class="btn small" type="button" data-ptest="' + i + '">Probar</button>' +
         (p.id ? '<button class="btn small" type="button" data-pon="' + H.esc(p.id) + '">Encender</button><button class="btn small" type="button" data-poff="' + H.esc(p.id) + '">Apagar</button>' : "") + "</td></tr>";
   }
   function plugsPanel(plugs) {
-    return '<form class="panel" id="thPlugs"><header><h2>Enchufes TP-Link adicionales (luces, lámparas)</h2><div class="spacer"></div>' +
+    return '<form class="panel" id="thPlugs"><header><h2>Lámpara para leer y otros enchufes</h2><div class="spacer"></div>' +
       '<button class="btn" type="button" id="thFind">Buscar enchufes en la red</button><button class="btn" type="button" id="thAddPlug">+ Enchufe</button><button class="btn primary" type="submit">Guardar</button></header>' +
       '<div id="thFound"></div>' +
-      '<div class="table-scroll"><table class="compact"><thead><tr><th>Activo</th><th>Nombre</th><th>Tipo</th><th>IP</th><th>Horario (enciende a apaga)</th><th>Luz para leer los sensores (franja)</th><th>Estado</th><th></th></tr></thead><tbody>' +
+      '<div class="table-scroll"><table class="compact"><thead><tr><th>Activo</th><th>Nombre</th><th>Tipo</th><th>IP o puerto</th><th>Horario (enciende a apaga)</th><th>Lámpara para leer (franja opcional)</th><th>Estado</th><th></th></tr></thead><tbody>' +
       plugs.map(plugRow).join("") +
       '</tbody></table></div><p class="form-err" hidden></p><p class="hint" style="padding:0 16px 14px">' +
       "<b>Horario</b>: el enchufe se enciende y se apaga solo a esas horas (déjalo vacío si no lo quieres). " +
-      "<b>Luz para leer los sensores</b>: en cada lectura la app enciende esta luz, espera los segundos indicados, toma las fotos y la vuelve a apagar; solo dentro de la franja (p. ej. 18:00 a 06:00, de noche). Si ya estaba encendida, no la toca. Si la app se cierra con la luz encendida, se apaga sola a los 10 minutos. " +
+      "<b>Lámpara para leer → Solo si no se puede leer</b> (recomendado): la app intenta leer sin lámpara; si no alcanza a ver los números, la enciende, espera los segundos indicados, toma las fotos y la apaga. De día queda apagada. Mientras la necesite, lee cada 4 min (cada 2 min si controla calefacción) para no prenderla y apagarla sin parar. Si encenderla no ayuda, espera 30 min antes de volver a probar. <b>En cada lectura</b>: la enciende siempre dentro de la franja. Deja la franja vacía para permitirla a cualquier hora, o pon p. ej. 18:00 a 06:00. Si ya estaba encendida, no la toca. Si la app se cierra con la luz encendida, se apaga sola a los 10 minutos. " +
       "Funciona con enchufes TP-Link <b>Kasa</b> (HS100, HS103, HS105, HS110, KP105, KP115…) en la misma red Wi-Fi 2,4 GHz. Los enchufes <b>Tapo</b> (P100, P105, P110) usan otro protocolo y aún no son compatibles. <b>Lámpara USB:</b> un puerto USB normal del computador no se puede apagar por software; conéctala a un <b>relé USB</b> tipo LCUS-1 (chip CH340, se ve como puerto COM; en «IP / puerto» escribe p. ej. COM3) o a un <b>hub YKUSH</b> (puerto 1–3, necesita el programa ykushcmd del fabricante), o usa un enchufe Kasa con un cargador USB. <button class=\"btn small\" type=\"button\" id=\"comList\">Ver puertos COM</button> <span id=\"comOut\" class=\"muted-text\"></span> Las lámparas de calor de cada caja se configuran arriba, en «Cajas, sensores y enchufes».</p></form>";
   }
 
@@ -227,7 +227,7 @@
     const collect = () => [...fp.querySelectorAll("tbody tr")].map((tr, k) => {
       const g = (f) => tr.querySelector('[data-f="' + f + '"]'), prev = plugs[Number(tr.dataset.i)] || {};
       return { id: prev.id || "enchufe-" + Date.now().toString(36) + k, name: g("name").value.trim() || "Enchufe " + (k + 1), enabled: g("enabled").checked, type: g("type").value, host: g("host").value.trim(),
-        schedule: { on: g("on").value.trim(), off: g("off").value.trim() }, readingLight: g("readingLight").checked, lightFrom: g("lightFrom").value.trim(), lightTo: g("lightTo").value.trim(), leadSec: Number(g("leadSec").value) || 5 };
+        schedule: { on: g("on").value.trim(), off: g("off").value.trim() }, readingLight: !!g("light").value, lightMode: g("light").value || undefined, lightFrom: g("lightFrom").value.trim(), lightTo: g("lightTo").value.trim(), leadSec: Number(g("leadSec").value) || 5 };
     });
     const addRow = (p) => { const list = collect(); fp.querySelector("tbody").insertAdjacentHTML("beforeend", plugRow(p, list.length)); };
     fp.addEventListener("submit", async (ev) => {
@@ -376,16 +376,21 @@
   }
 
   /** Antes de las fotos: enciende las «luces de lectura» (si las hay y es su franja). Devuelve ms de espera, o 0. */
-  async function readingLight(on) {
+  const lights = (mode) => ((S.status && S.status.plugs) || []).filter((p) => p.enabled && p.readingLight && (p.lightMode === "auto") === (mode === "auto"));
+  /** ¿Hay una lámpara configurada como «solo si no se puede leer»? */
+  function lightOnDemand() { return S.online !== false && lights("auto").length > 0; }
+  /** ¿Alguna caja calienta con un enchufe real? (el termostato exige lecturas recientes) */
+  function heatingActive() { return ((S.status && S.status.boxes) || []).some((b) => b.enabled !== false && b.heater && b.heater.type && b.heater.type !== "sim"); }
+  async function readingLight(on, need) {
     if (S.online === false && Date.now() - S.lastPoll < 30000) return 0;
-    if (on && S.status && !(S.status.plugs || []).some((p) => p.enabled && p.readingLight)) return 0;
-    try { const r = await gw("POST", "/api/reading-light", { on: !!on }); return on ? r.leadMs || 0 : 0; }
+    if (on && S.status && !lights(need ? "auto" : "franja").length) return 0;
+    try { const r = await gw("POST", "/api/reading-light", { on: !!on, need: !!need }); return on ? r.leadMs || 0 : 0; }
     catch (e) { return 0; }
   }
 
   window.MonThermalUI = {
     attach(app, helpers) { App = app; H = helpers; },
-    poll, onCycle, render, dashboardHtml, bindModeButtons, readingLight,
+    poll, onCycle, render, dashboardHtml, bindModeButtons, readingLight, lightOnDemand, heatingActive,
     api: (method, path, body) => gw(method, path, body),
     getStatus: () => (S.online ? S.status : null),
     get online() { return S.online; },
