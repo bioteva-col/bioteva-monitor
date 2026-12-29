@@ -113,7 +113,7 @@
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
   }
   // Versión de la app (cámbiala junto con VERSION de sw.js al publicar).
-  const APP_VERSION = "v27", APP_DATE = "16-dic-2026";
+  const APP_VERSION = "v28", APP_DATE = "28-dic-2026";
   const BACKUP_URL = "http://127.0.0.1:4479/api/backup";
   const u8ToB64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
   /**
@@ -251,7 +251,7 @@
     const cam = App.cam.streams[0], track = cam && cam.stream.getVideoTracks()[0];
     return { kind: "bioteva-diagnostico", version: APP_VERSION, generatedAt: now, generatedLocal: L.fmtDateTime(now), userAgent: navigator.userAgent, extension: !!App.isExtension, running: !!App.running,
       camera: { status: App.cam.status, error: App.cam.error, label: cam ? cam.label : null, settings: track && track.getSettings ? track.getSettings() : null, capabilities: track && track.getCapabilities ? Object.keys(track.getCapabilities()) : null, permission: await camPermission() },
-      settings: S, sensors, lifecycle: (App.lifecycle || []).slice(-120), problems: (App.problems || []).slice(-150), power, analysis, events7d: evCount, recentReadings: recent, learning: { stats: learnStats, samples: App.learn.samples.slice(-1500) }, lcdSamples: App.lcdSamples };
+      settings: S, sensors, lifecycle: (App.lifecycle || []).slice(-120), problems: (App.problems || []).slice(-150), power, analysis, events7d: evCount, recentReadings: recent, learning: { stats: learnStats, net: !!Seg.digitNet(), samples: App.learn.samples.filter((x) => x.g).concat(App.learn.samples.filter((x) => !x.g).slice(-1500)) }, lcdSamples: App.lcdSamples };
   }
   async function diagnosticsText(d) {
     const lines = ["BioTeva Monitor " + d.version + " · diagnóstico " + d.generatedLocal, "Cámara: " + d.camera.status + (d.camera.error ? " (" + d.camera.error + ")" : "") + " · permiso " + d.camera.permission];
@@ -621,6 +621,9 @@
       const r = rd.results[key];
       fields[key] = { text: r.text, confidence: r.confidence, alts: r.alts || [] };
       if (rd.angle[key]) fields[key].tiltDeg = rd.angle[key];
+      if (r.net) fields[key].net = r.net; // segunda opinión de la red de cifras (para el diagnóstico)
+      // origen de la imagen para poder guardar el recorte de cada cifra al aprender (no se guarda con la lectura)
+      Object.defineProperty(r, "src", { value: { img: clean, f: cal.fields[key], slantDeg: cal.slantDeg, light: cal.lightSegments }, enumerable: false, configurable: true });
       details[key] = r;
     });
     const thumb = Seg.thumbnail(raw);
@@ -758,6 +761,21 @@
     const fn = App.learn.knn[sensorId];
     return fn ? () => (x) => { const r = fn(x); return r; } : null;
   }
+  /** Recorte de cada cifra (14×20, base64) tal como la ve la red: sirve para reentrenarla con ESTA cámara. */
+  function digitCrops(src) {
+    if (!src || !src.f || !Seg.digitNet()) return null;
+    try {
+      const im = src.img, f = src.f;
+      return Seg.netCrops(im, { x: f.x * im.w, y: f.y * im.h, w: f.w * im.w, h: f.h * im.h }, f.digits, Math.tan(((src.slantDeg || 0) * Math.PI) / 180), !!src.light, 0, 0)
+        .map((c) => btoa(String.fromCharCode.apply(null, Array.from(c, (v) => Math.round(v * 31) + 128))));
+    } catch (e) { return null; }
+  }
+  /** Como mucho 900 recortes: se quitan primero los de lecturas corregidas y los más viejos (los rasgos se conservan). */
+  function trimCrops() {
+    const withG = App.learn.samples.filter((x) => x.g);
+    if (withG.length <= 900) return;
+    withG.sort((a, b) => a.w - b.w || a.ts - b.ts).slice(0, withG.length - 900).forEach((x) => { delete x.g; });
+  }
   /** Agrega las muestras de un campo leído: label = texto correcto (p. ej. "21.9"). */
   function addLearnSamples(sensorId, key, detail, label, weight) {
     if (!detail || !detail.digits || !detail.digits.length || label == null) return 0;
@@ -766,11 +784,15 @@
     if (chars.length > n) return 0;
     while (chars.length < n) chars.unshift(" ");
     let added = 0;
+    const crops = weight >= 1 ? digitCrops(detail.src) : null; // solo lo escrito por la persona o corregido
     detail.digits.forEach((d, i) => {
       if (!d.feat) return;
-      App.learn.samples.push({ s: sensorId, f: key, ch: chars[i], x: d.feat, w: weight, ts: Date.now() });
+      const smp = { s: sensorId, f: key, ch: chars[i], x: d.feat, w: weight, ts: Date.now() };
+      if (crops && crops[i]) smp.g = crops[i];
+      App.learn.samples.push(smp);
       added++;
     });
+    trimCrops();
     if (App.learn.samples.length > LEARN_MAX) {
       // se descartan primero las automáticas más viejas; lo que escribió la persona se conserva
       const extra = App.learn.samples.length - LEARN_MAX;
@@ -3099,6 +3121,7 @@
     host.innerHTML =
       '<p class="hint">La app guarda en este computador una <b>base de datos de dígitos etiquetados</b> y la usa cuando la regla fija duda. Aprende sola de las lecturas confiables, pero lo que más le enseña es que <b>escribas los valores reales</b> en Calibrar → «Compara» (cada vez que veas una lectura dudosa: 3 o 4 veces al día los primeros días, a distintas horas y con distinta luz).</p>' +
       '<div class="table-scroll"><table><thead><tr><th>Sensor</th><th>Muestras</th><th>Escritas por ti</th><th>Acierto solo con la regla</th><th>Acierto con aprendizaje</th><th>Muestras por dígito</th></tr></thead><tbody>' + rows + "</tbody></table></div>" +
+      '<p class="hint"><b>Red de cifras:</b> ' + (Seg.digitNet() ? "activa. Es una segunda opinión: si no coincide con la regla y no está muy segura, la lectura queda como dudosa en vez de guardarse mal." : "no cargada (se lee solo con la regla).") + " Recortes reales guardados para mejorarla: <b>" + all.filter((x) => x.g).length + '</b> (van en «Paquete de diagnóstico»).</p>' +
       '<p class="hint">El acierto se estima dejando cada muestra fuera y adivinándola con las demás (solo cuenta cuando hay al menos 20 muestras de ese sensor).</p>' +
       '<div class="row-actions"><button class="btn primary" type="button" id="lnCal">Enseñar ahora (Calibrar → Compara)</button><button class="btn" type="button" id="lnExp">Exportar base (JSON)</button><label class="btn">Importar base<input type="file" id="lnImp" accept="application/json,.json" hidden></label><button class="btn ghost" type="button" id="lnDel">Borrar lo aprendido</button></div>';
     $("#lnCal").addEventListener("click", () => showView("calibracion"));

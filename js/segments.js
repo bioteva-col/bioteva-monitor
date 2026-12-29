@@ -2222,6 +2222,108 @@
     return new RegExp("^-?(0|[1-9]\\d*)" + (d ? "\\.\\d{" + d + "}" : "") + "$").test(r.text);
   };
 
+  // ─────────────────────────── red de cifras (segunda opinión) ───────────────────────────
+  //
+  // Red pequeña propia (js/digitnet.js: pesos entrenados SOLO con cifras de 7 segmentos generadas, ver
+  // _herramientas-monitor/banco/entrenar.mjs). Mira la cifra completa con su margen, así que tolera cuadros
+  // corridos, trazos gruesos, borrosos o con reflejo, que es donde falla la regla de los 7 puntos.
+  // Si digitnet.js no está cargado, la lectura funciona igual que antes.
+  var NET = null;
+  function digitNet() {
+    if (NET) return NET;
+    var j = root.MonDigitNet;
+    if (!j) return null;
+    var un = function (q) { var s = atob(q.d), o = new Float32Array(s.length); for (var i = 0; i < s.length; i++) { var c = s.charCodeAt(i); o[i] = (c > 127 ? c - 256 : c) * q.s; } return o; };
+    return (NET = { gw: j.gw, gh: j.gh, ni: j.gw * j.gh, nh: j.nh, cl: j.cl, w1: un(j.w1), b1: j.b1, w2: un(j.w2), b2: j.b2 });
+  }
+  /** Recortes normalizados de las cifras de un campo (tinta positiva), con un corrimiento du,dv (fracción de celda / alto). */
+  function netCrops(img, roi, digits, tanSlant, light, du, dv) {
+    var N = digitNet(), cw = roi.w / digits, cr = [], st = [], mx = 0, inner = [], i, z;
+    for (i = 0; i < digits; i++) {
+      var c = new Float32Array(N.ni), k = 0;
+      for (var r = 0; r < N.gh; r++) for (var q = 0; q < N.gw; q++, k++) {
+        var v = 0;
+        for (var a = 0; a < 2; a++) for (var b = 0; b < 2; b++) {
+          var u = i - 0.15 + (1.3 * (q + 0.25 + 0.5 * a)) / N.gw + du, y = -0.12 + (1.24 * (r + 0.25 + 0.5 * b)) / N.gh + dv;
+          v += sample(img, roi.x + u * cw + (0.5 - y) * roi.h * tanSlant, roi.y + y * roi.h);
+        }
+        c[k] = light ? v / 4 : -v / 4;
+        if (r > 2 && r < N.gh - 3) inner.push(c[k]);
+      }
+      cr.push(c);
+    }
+    // El marco negro del display o la línea divisoria pueden ser mucho más oscuros que las cifras y «apagarlas»
+    // al normalizar: nada cuenta con más tinta que la que hay en el centro de las celdas.
+    inner.sort(function (a, b) { return a - b; });
+    var cap = inner[Math.floor(inner.length * 0.98)];
+    for (i = 0; i < digits; i++) {
+      var m = 0, s = 0; c = cr[i];
+      for (z = 0; z < N.ni; z++) { if (c[z] > cap) c[z] = cap; m += c[z]; }
+      m /= N.ni;
+      for (z = 0; z < N.ni; z++) s += (c[z] - m) * (c[z] - m);
+      s = Math.sqrt(s / N.ni); if (s > mx) mx = s;
+      st.push([m, s]);
+    }
+    cr.forEach(function (c, i) { var g = 1 / Math.max(st[i][1], 0.35 * mx, 1e-6); for (var j = 0; j < c.length; j++) c[j] = Math.max(-4, Math.min(4, (c[j] - st[i][0]) * g)); });
+    return cr;
+  }
+  function netProbs(x) {
+    var N = digitNet(), nc = N.cl.length, o = new Float64Array(nc), c, i, j, mx = -Infinity, t = 0;
+    for (c = 0; c < nc; c++) o[c] = N.b2[c];
+    for (j = 0; j < N.nh; j++) {
+      var s = N.b1[j], b = j * N.ni;
+      for (i = 0; i < N.ni; i++) s += N.w1[b + i] * x[i];
+      if (s > 0) for (c = 0; c < nc; c++) o[c] += N.w2[c * N.nh + j] * s;
+    }
+    for (c = 0; c < nc; c++) if (o[c] > mx) mx = o[c];
+    for (c = 0; c < nc; c++) t += o[c] = Math.exp(o[c] - mx);
+    for (c = 0; c < nc; c++) o[c] /= t;
+    return o;
+  }
+  var NET_SHIFTS = [[0, 0], [-0.07, 0], [0.07, 0], [0, -0.05], [0, 0.05]];
+  /** Lee un campo con la red: promedia varias vistas (corrimientos × imágenes). @returns { text, conf 0–1 (la cifra más dudosa), chars, ps } */
+  function netField(imgs, roi, opts) {
+    var N = digitNet();
+    if (!N) return null;
+    var n = opts.digits, tan = Math.tan(((opts.slantDeg || 0) * Math.PI) / 180), P = [], ci, views = 0;
+    for (ci = 0; ci < n; ci++) P.push(new Float64Array(N.cl.length));
+    imgs.forEach(function (im) {
+      NET_SHIFTS.forEach(function (sh) {
+        views++;
+        netCrops(im, roi, n, tan, !!opts.lightSegments, sh[0], sh[1]).forEach(function (x, i) { var p = netProbs(x); for (var c = 0; c < p.length; c++) P[i][c] += p[c]; });
+      });
+    });
+    var chars = [], ps = [], conf = 1;
+    P.forEach(function (p) { var b = 0; for (var c = 1; c < p.length; c++) if (p[c] > p[b]) b = c; chars.push(N.cl[b]); ps.push(p[b] / views); conf = Math.min(conf, p[b] / views); });
+    var body = chars.join("").replace(/^ +/, ""), d = opts.decimals || 0;
+    var text = d && body.length > d ? body.slice(0, -d) + "." + body.slice(-d) : body;
+    if (/ /.test(body) || /.-/.test(body)) { conf = 0; }
+    return { text: text, conf: conf, chars: chars, ps: ps };
+  }
+  /**
+   * Junta la regla y la red en un solo resultado (modifica r). De acuerdo → sube la confianza. En desacuerdo →
+   * decide la red solo si está muy segura; si no, la lectura queda DUDOSA (confianza < 60): es preferible un
+   * dato menos que un dato equivocado. Lo aprendido de lo que la persona escribió no se toca.
+   */
+  function fuseNet(r, nf, okNet, sure) {
+    if (!r || !nf || r.blank) return r;
+    r.net = { text: nf.text, conf: Math.round(nf.conf * 100) };
+    if (nf.text === r.text && nf.conf < NET_LOW && !(r.digits || []).some(function (d) { return d.learned; })) { r.confidence = Math.min(r.confidence, NET_DOUBT); return r; }
+    if (nf.text === r.text) { r.confidence = Math.max(r.confidence, Math.min(99, Math.round(1000 * (0.45 + 0.6 * nf.conf)) / 10)); return r; }
+    if ((r.digits || []).some(function (d) { return d.learned; })) return r;
+    var alts = r.alts || [];
+    if (okNet && nf.conf >= (sure || NET_SURE)) {
+      if (r.text && alts.indexOf(r.text) < 0) alts = [r.text].concat(alts);
+      r.alts = alts.filter(function (a) { return a !== nf.text; });
+      r.ruleText = r.text; r.text = nf.text; r.confidence = Math.round(100 * Math.min(0.9, nf.conf));
+    } else {
+      if (okNet && alts.indexOf(nf.text) < 0) r.alts = [nf.text].concat(alts);
+      r.confidence = Math.min(r.confidence, NET_DOUBT);
+    }
+    return r;
+  }
+  var NET_SURE = 0.65, NET_LOW = 0.45, NET_DOUBT = 45;
+
   /**
    * Lee todos los campos de una pantalla tolerando una PEQUEÑA INCLINACIÓN del sensor
    * (o de la cámara) respecto a la calibración. Primero lee en la posición calibrada; solo
@@ -2232,6 +2334,26 @@
    */
   function readLcd(frame, quad, fields, opts) {
     opts = opts || {};
+    var out = readLcdRule(frame, quad, fields, opts);
+    if (opts.net === false || !digitNet()) return out;
+    var views = {};
+    Object.keys(out.results).forEach(function (k) {
+      var r = out.results[k], f = fields[k], best = null;
+      if (k === "time" || !r || r.blank) return;
+      [0, out.angle[k] || 0].forEach(function (a, i) {
+        if (i && !a) return;
+        if (!views[a]) { var l = a ? prepareLcd(frame, rotateQuad(quad, a), opts.width || 480) : out.lcd; views[a] = { l: l, imgs: [l.img, normalize(boxBlur3(localContrast(l.raw, Math.max(6, Math.round(Math.min(l.raw.w, l.raw.h) / 6)))), 0.01, 0.99)] }; }
+        var l = views[a].l, nf = netField(views[a].imgs, { x: f.x * l.size.w, y: f.y * l.size.h, w: f.w * l.size.w, h: f.h * l.size.h }, { digits: f.digits, decimals: f.decimals, slantDeg: opts.slantDeg || 0, lightSegments: opts.lightSegments });
+        // al girar, el cuadro puede cortar el borde de una cifra (un «3» sin su lado queda como «7»): si la red
+        // lee distinto con y sin giro, no está segura
+        if (best && best.text !== nf.text) { best = nf.conf > best.conf ? nf : best; best.conf = Math.min(best.conf, NET_LOW - 0.01); }
+        else if (!best || nf.conf > best.conf) best = nf;
+      });
+      fuseNet(r, best, fieldOk({ text: best.text }, k, f), opts.netSure);
+    });
+    return out;
+  }
+  function readLcdRule(frame, quad, fields, opts) {
     var keys = Object.keys(fields).filter(function (k) { return fields[k] && fields[k].enabled !== false; });
     var fmtOf = function (k) { return k === "time" ? "time" : "number"; };
     var readAt = function (q, slant, only, imgOverride, lightOverride) {
@@ -2619,6 +2741,10 @@
     fitLayout: fitLayout,
     localContrast: localContrast,
     gammaImg: gammaImg,
+    digitNet: digitNet,
+    netCrops: netCrops,
+    netField: netField,
+    fuseNet: fuseNet,
     makeKnn: makeKnn,
     ruleChar: ruleChar,
     learnAccuracy: learnAccuracy,
