@@ -19,7 +19,7 @@
 
   async function gw(method, path, body) {
     const ctl = new AbortController();
-    const to = setTimeout(() => ctl.abort(), /^POST/.test(method) && path === "/api/weekly" ? 200000 : /^\/api\/(weekly|summary|alerts\/test|telegram)/.test(path) ? 30000 : 4000); // enviar correo tarda más
+    const to = setTimeout(() => ctl.abort(), /^POST/.test(method) && path === "/api/weekly" ? 330000 : /^\/api\/(weekly|summary|alerts\/test|telegram)/.test(path) ? 30000 : 4000); // enviar correo tarda más
     try {
       const r = await fetch(GW + path, { method, headers: { "content-type": "application/json", "x-bioteva": "1" }, body: body ? JSON.stringify(body) : undefined, signal: ctl.signal });
       const j = await r.json().catch(() => ({}));

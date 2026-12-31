@@ -9,6 +9,7 @@
  *   MonWeekly.week(days, prevDays, sensors, S, x)   → análisis de la semana (puro)
  *   MonWeekly.html(w, { img, full, version })       → informe en HTML; img(id) da la dirección de cada gráfica
  *   MonWeekly.text(w)                               → versión de solo texto
+ *   MonWeekly.poster(w) / caption(w)                → imagen resumen de una página y su texto (Telegram)
  *   MonWeekly.charts(w)                             → [{ id, title, alt, w, h, draw(ctx) }]
  */
 (function (root) {
@@ -273,6 +274,43 @@
     return out.map((g) => Object.assign({ w: W }, g));
   }
 
+  /** Parte un texto en renglones que caben en el ancho dado. */
+  function wrap(c, s, width, max) {
+    const out = []; let line = "";
+    s.split(" ").forEach((p) => { const t = line ? line + " " + p : p; if (line && c.measureText(t).width > width) { out.push(line); line = p; } else line = t; });
+    out.push(line);
+    if (out.length > max) { out.length = max; out[max - 1] = out[max - 1].replace(/[ ,;.]+$/, "") + "…"; }
+    return out;
+  }
+  /** Imagen resumen: cifras de cada caja, temperatura por día y qué revisar. Pensada para verse en el celular. */
+  function poster(w) {
+    const acts = w.actions.slice(0, 4), top = 76, card = 92, chart = 250, h = top + 34 + w.sens.length * (card + chart + 14) + 40 + acts.length * 38 + 34;
+    return { w: W, h, draw: (c) => {
+      c.fillStyle = C.bg; c.fillRect(0, 0, W, h); c.fillStyle = C.brand; c.fillRect(0, 0, W, 64);
+      txt(c, "Informe semanal · cajas de grillos", 16, 28, { bold: true, size: 20, color: "#fff" }); txt(c, period(w), 16, 50, { size: 14, color: "#DDEBD8" });
+      txt(c, w.total ? "Vigilancia: " + Math.round(w.covered / HOUR) + " de " + Math.round(w.spanMs / HOUR) + " horas (" + Math.round(w.coveredPct) + " %)" : "Sin lecturas en toda la semana", 16, top + 18, { bold: true, size: 15, color: !w.total || w.coveredPct < 60 ? C.crit : w.coveredPct < 90 ? C.warn : C.ok });
+      let y = top + 34;
+      w.sens.forEach((a) => {
+        const inside = (o, m) => (m ? Math.round(100 - pct(o, m)) + " %" : "–");
+        c.fillStyle = "#fff"; c.fillRect(12, y, W - 24, card + chart); txt(c, a.name, 24, y + 24, { bold: true, size: 17, color: C.brand });
+        [["Temperatura", n1(a.temp.mean) + " °C", "de " + n1(a.temp.min) + " a " + n1(a.temp.max)], ["Dentro del límite", a.hasLimits ? inside(a.above + a.below, a.measured) : "–", a.hasLimits ? lim(a.tempMin, a.tempMax, "°C") : "sin límites"], ["Humedad", n1(a.hum.mean, 0) + " %", "de " + n1(a.hum.min, 0) + " a " + n1(a.hum.max, 0)], ["Lecturas confiables", a.reliablePct == null ? "–" : Math.round(a.reliablePct) + " %", a.total.toLocaleString("es-CO") + " lecturas"]].forEach((k, i) => {
+          const x = 24 + i * 150; txt(c, k[0], x, y + 44, { size: 12 }); txt(c, k[1], x, y + 67, { bold: true, size: 21, color: i === 1 && a.hasLimits && a.measured && pct(a.above + a.below, a.measured) >= 10 ? C.crit : C.ink }); txt(c, k[2], x, y + 84, { size: 12 });
+        });
+        c.save(); c.translate(20, y + card); c.scale(0.9375, 0.9375); rangeChart(c, 262, w, a, "temp", "°C", 1, a.tempMin, a.tempMax, "Temperatura de cada día, " + a.label, C.ok); c.restore();
+        y += card + chart + 14;
+      });
+      txt(c, "Qué revisar", 16, y + 20, { bold: true, size: 17, color: C.brand }); y += 40;
+      acts.forEach((s, i) => { txt(c, "", 0, 0, { size: 13.5 }); wrap(c, i + 1 + ". " + s, W - 36, 2).forEach((l, k) => txt(c, l, k ? 32 : 16, y + k * 17, { size: 13.5, color: C.ink })); y += 38; });
+      txt(c, "Describe lo que midió la cámara; no afirma causas. El detalle va en el PDF.", 16, h - 12, { size: 11 });
+    } };
+  }
+  function caption(w) {
+    const f = w.findings.filter((x) => x.level === "crit" || x.level === "warn"), use = f.length ? f : w.findings.slice(0, 2);
+    let o = "📋 Informe semanal · " + period(w);
+    use.forEach((x) => { const l = "\n• " + x.text; if (o.length + l.length < 980) o += l; });
+    return o;
+  }
+
   // ─────────────────────────── texto y HTML ───────────────────────────
   const period = (w) => dayName(w.from) + " al " + dayName(w.to) + " de " + new Date(w.to).getFullYear();
   const outTxt = (d, a) => (a.hasLimits ? (d.eps.length ? dur(span(d.eps)) : d.measured ? "0" : "–") : "sin límites");
@@ -299,7 +337,7 @@
     if (o.full) w.sens.forEach((a) => { b += h2(esc(a.name) + " · promedio por hora del día") + "<table " + T + "><tr>" + th("Hora", 1) + th(a.label) + th(a.otherLabel) + th("Humedad") + th("Lecturas") + th("Confiables") + "</tr>" + a.hours.map((x) => "<tr>" + td(p2(x.h) + ":00", 1) + td(n1(x.temp)) + td(n1(x.other)) + td(n1(x.hum, 0)) + td(x.n) + td(x.n ? Math.round(pct(x.rel, x.n)) + " %" : "–") + "</tr>").join("") + "</table>"; });
     b += h2("Cómo leer este informe") + '<p style="margin:0"><b>OUT</b> es la punta del cable, dentro de la caja. <b>IN</b> es el aire donde está el aparato. <b>Lectura confiable</b>: las cifras se leyeron con claridad; solo esas cuentan. <b>Fuera de límite</b>: tiempo con dos o más lecturas seguidas por fuera; una lectura suelta no se cuenta. El promedio de la semana es el promedio de los días.</p>';
     b += '<p style="margin-top:24px;color:' + C.muted + ';font-size:12px">BioTeva Monitor ' + esc(o.version || "") + " · generado el " + esc(L.fmtDateTime(w.now)) + ". Describe lo que midió la cámara; no afirma causas ni efectos en los grillos." + (o.note ? " " + esc(o.note) : "") + "</p>";
-    return '<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BioTeva · Informe semanal ' + L.dayKey(w.from) + '</title></head><body style="margin:0;background:' + C.bg + '"><div style="max-width:680px;margin:0 auto;padding:20px 14px;color:' + C.ink + ';font:15px/1.5 Arial,Helvetica,sans-serif">' + b + "</div></body></html>";
+    return '<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BioTeva · Informe semanal ' + L.dayKey(w.from) + '</title><style>@page{size:A4;margin:12mm}@media print{*{-webkit-print-color-adjust:exact;print-color-adjust:exact}img,tr,li{break-inside:avoid}h2,h3{break-after:avoid}}</style></head><body style="margin:0;background:' + C.bg + '"><div style="max-width:680px;margin:0 auto;padding:20px 14px;color:' + C.ink + ';font:15px/1.5 Arial,Helvetica,sans-serif">' + b + "</div></body></html>";
   }
   function text(w) {
     const o = ["INFORME SEMANAL · " + period(w), "", "EN POCAS PALABRAS"].concat(w.findings.map((f) => "- " + f.text), ["", "QUÉ REVISAR"], w.actions.map((a, i) => i + 1 + ". " + a), ["", "QUÉ PASÓ CADA DÍA"]);
@@ -308,5 +346,5 @@
   }
   const subject = (w) => "Informe semanal de las cajas · " + period(w);
 
-  root.MonWeekly = { day, week, html, text, charts, subject };
+  root.MonWeekly = { day, week, html, text, charts, subject, poster, caption };
 })(typeof self !== "undefined" ? self : globalThis);

@@ -5495,6 +5495,7 @@
  *   MonWeekly.week(days, prevDays, sensors, S, x)   → análisis de la semana (puro)
  *   MonWeekly.html(w, { img, full, version })       → informe en HTML; img(id) da la dirección de cada gráfica
  *   MonWeekly.text(w)                               → versión de solo texto
+ *   MonWeekly.poster(w) / caption(w)                → imagen resumen de una página y su texto (Telegram)
  *   MonWeekly.charts(w)                             → [{ id, title, alt, w, h, draw(ctx) }]
  */
 (function (root) {
@@ -5759,6 +5760,43 @@
     return out.map((g) => Object.assign({ w: W }, g));
   }
 
+  /** Parte un texto en renglones que caben en el ancho dado. */
+  function wrap(c, s, width, max) {
+    const out = []; let line = "";
+    s.split(" ").forEach((p) => { const t = line ? line + " " + p : p; if (line && c.measureText(t).width > width) { out.push(line); line = p; } else line = t; });
+    out.push(line);
+    if (out.length > max) { out.length = max; out[max - 1] = out[max - 1].replace(/[ ,;.]+$/, "") + "…"; }
+    return out;
+  }
+  /** Imagen resumen: cifras de cada caja, temperatura por día y qué revisar. Pensada para verse en el celular. */
+  function poster(w) {
+    const acts = w.actions.slice(0, 4), top = 76, card = 92, chart = 250, h = top + 34 + w.sens.length * (card + chart + 14) + 40 + acts.length * 38 + 34;
+    return { w: W, h, draw: (c) => {
+      c.fillStyle = C.bg; c.fillRect(0, 0, W, h); c.fillStyle = C.brand; c.fillRect(0, 0, W, 64);
+      txt(c, "Informe semanal · cajas de grillos", 16, 28, { bold: true, size: 20, color: "#fff" }); txt(c, period(w), 16, 50, { size: 14, color: "#DDEBD8" });
+      txt(c, w.total ? "Vigilancia: " + Math.round(w.covered / HOUR) + " de " + Math.round(w.spanMs / HOUR) + " horas (" + Math.round(w.coveredPct) + " %)" : "Sin lecturas en toda la semana", 16, top + 18, { bold: true, size: 15, color: !w.total || w.coveredPct < 60 ? C.crit : w.coveredPct < 90 ? C.warn : C.ok });
+      let y = top + 34;
+      w.sens.forEach((a) => {
+        const inside = (o, m) => (m ? Math.round(100 - pct(o, m)) + " %" : "–");
+        c.fillStyle = "#fff"; c.fillRect(12, y, W - 24, card + chart); txt(c, a.name, 24, y + 24, { bold: true, size: 17, color: C.brand });
+        [["Temperatura", n1(a.temp.mean) + " °C", "de " + n1(a.temp.min) + " a " + n1(a.temp.max)], ["Dentro del límite", a.hasLimits ? inside(a.above + a.below, a.measured) : "–", a.hasLimits ? lim(a.tempMin, a.tempMax, "°C") : "sin límites"], ["Humedad", n1(a.hum.mean, 0) + " %", "de " + n1(a.hum.min, 0) + " a " + n1(a.hum.max, 0)], ["Lecturas confiables", a.reliablePct == null ? "–" : Math.round(a.reliablePct) + " %", a.total.toLocaleString("es-CO") + " lecturas"]].forEach((k, i) => {
+          const x = 24 + i * 150; txt(c, k[0], x, y + 44, { size: 12 }); txt(c, k[1], x, y + 67, { bold: true, size: 21, color: i === 1 && a.hasLimits && a.measured && pct(a.above + a.below, a.measured) >= 10 ? C.crit : C.ink }); txt(c, k[2], x, y + 84, { size: 12 });
+        });
+        c.save(); c.translate(20, y + card); c.scale(0.9375, 0.9375); rangeChart(c, 262, w, a, "temp", "°C", 1, a.tempMin, a.tempMax, "Temperatura de cada día, " + a.label, C.ok); c.restore();
+        y += card + chart + 14;
+      });
+      txt(c, "Qué revisar", 16, y + 20, { bold: true, size: 17, color: C.brand }); y += 40;
+      acts.forEach((s, i) => { txt(c, "", 0, 0, { size: 13.5 }); wrap(c, i + 1 + ". " + s, W - 36, 2).forEach((l, k) => txt(c, l, k ? 32 : 16, y + k * 17, { size: 13.5, color: C.ink })); y += 38; });
+      txt(c, "Describe lo que midió la cámara; no afirma causas. El detalle va en el PDF.", 16, h - 12, { size: 11 });
+    } };
+  }
+  function caption(w) {
+    const f = w.findings.filter((x) => x.level === "crit" || x.level === "warn"), use = f.length ? f : w.findings.slice(0, 2);
+    let o = "📋 Informe semanal · " + period(w);
+    use.forEach((x) => { const l = "\n• " + x.text; if (o.length + l.length < 980) o += l; });
+    return o;
+  }
+
   // ─────────────────────────── texto y HTML ───────────────────────────
   const period = (w) => dayName(w.from) + " al " + dayName(w.to) + " de " + new Date(w.to).getFullYear();
   const outTxt = (d, a) => (a.hasLimits ? (d.eps.length ? dur(span(d.eps)) : d.measured ? "0" : "–") : "sin límites");
@@ -5785,7 +5823,7 @@
     if (o.full) w.sens.forEach((a) => { b += h2(esc(a.name) + " · promedio por hora del día") + "<table " + T + "><tr>" + th("Hora", 1) + th(a.label) + th(a.otherLabel) + th("Humedad") + th("Lecturas") + th("Confiables") + "</tr>" + a.hours.map((x) => "<tr>" + td(p2(x.h) + ":00", 1) + td(n1(x.temp)) + td(n1(x.other)) + td(n1(x.hum, 0)) + td(x.n) + td(x.n ? Math.round(pct(x.rel, x.n)) + " %" : "–") + "</tr>").join("") + "</table>"; });
     b += h2("Cómo leer este informe") + '<p style="margin:0"><b>OUT</b> es la punta del cable, dentro de la caja. <b>IN</b> es el aire donde está el aparato. <b>Lectura confiable</b>: las cifras se leyeron con claridad; solo esas cuentan. <b>Fuera de límite</b>: tiempo con dos o más lecturas seguidas por fuera; una lectura suelta no se cuenta. El promedio de la semana es el promedio de los días.</p>';
     b += '<p style="margin-top:24px;color:' + C.muted + ';font-size:12px">BioTeva Monitor ' + esc(o.version || "") + " · generado el " + esc(L.fmtDateTime(w.now)) + ". Describe lo que midió la cámara; no afirma causas ni efectos en los grillos." + (o.note ? " " + esc(o.note) : "") + "</p>";
-    return '<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BioTeva · Informe semanal ' + L.dayKey(w.from) + '</title></head><body style="margin:0;background:' + C.bg + '"><div style="max-width:680px;margin:0 auto;padding:20px 14px;color:' + C.ink + ';font:15px/1.5 Arial,Helvetica,sans-serif">' + b + "</div></body></html>";
+    return '<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BioTeva · Informe semanal ' + L.dayKey(w.from) + '</title><style>@page{size:A4;margin:12mm}@media print{*{-webkit-print-color-adjust:exact;print-color-adjust:exact}img,tr,li{break-inside:avoid}h2,h3{break-after:avoid}}</style></head><body style="margin:0;background:' + C.bg + '"><div style="max-width:680px;margin:0 auto;padding:20px 14px;color:' + C.ink + ';font:15px/1.5 Arial,Helvetica,sans-serif">' + b + "</div></body></html>";
   }
   function text(w) {
     const o = ["INFORME SEMANAL · " + period(w), "", "EN POCAS PALABRAS"].concat(w.findings.map((f) => "- " + f.text), ["", "QUÉ REVISAR"], w.actions.map((a, i) => i + 1 + ". " + a), ["", "QUÉ PASÓ CADA DÍA"]);
@@ -5794,7 +5832,7 @@
   }
   const subject = (w) => "Informe semanal de las cajas · " + period(w);
 
-  root.MonWeekly = { day, week, html, text, charts, subject };
+  root.MonWeekly = { day, week, html, text, charts, subject, poster, caption };
 })(typeof self !== "undefined" ? self : globalThis);
 
 
@@ -5914,7 +5952,7 @@
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
   }
   // Versión de la app (cámbiala junto con VERSION de sw.js al publicar).
-  const APP_VERSION = "v31", APP_DATE = "30-dic-2026";
+  const APP_VERSION = "v32", APP_DATE = "30-dic-2026";
   const BACKUP_URL = "http://127.0.0.1:4479/api/backup";
   const u8ToB64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
   /**
@@ -6149,14 +6187,11 @@
     try { dv = await window.MonThermalUI.api("GET", "/api/weekly/events?from=" + from + "&to=" + to); } catch (e) { /* sin servicio local: el informe sale sin equipos */ }
     const events = (await App.store.eventsRange(from, to)).filter((e) => e.source !== "simulation");
     const w = Wk.week(days, prev, App.sensors, S, { now, from, to, events, devices: dv ? dv.events.filter((e) => e.box_id !== "alertas" || e.reason === "ALERTA") : [], boxNames: dv ? dv.names : {}, devicesCut: !!(dv && dv.cut) });
-    const images = Wk.charts(w).map((g) => {
-      const c = document.createElement("canvas"); c.width = g.w * 2; c.height = g.h * 2;
-      const x = c.getContext("2d"); x.scale(2, 2); g.draw(x);
-      return { cid: g.id, base64: c.toDataURL("image/png").split(",")[1] };
-    });
+    const png = (g) => { const c = document.createElement("canvas"); c.width = g.w * 2; c.height = g.h * 2; const x = c.getContext("2d"); x.scale(2, 2); g.draw(x); return c.toDataURL("image/png").split(",")[1]; };
+    const images = Wk.charts(w).map((g) => ({ cid: g.id, base64: png(g) })), poster = png(Wk.poster(w));
     const full = Wk.html(w, { full: true, version: APP_VERSION, img: (id) => "data:image/png;base64," + images.find((i) => i.cid === id).base64 });
     const name = "bioteva-monitor_semana_" + L.dayKey(from), attachments = [{ name: name + ".html", base64: u8ToB64(new TextEncoder().encode(full)) }];
-    let note = "Adjuntos: informe completo (HTML)";
+    let note = "Adjuntos: informe completo";
     if (w.total) {
       try {
         const rs = []; for (const d of days) rs.push(...(await App.store.readingsRange(d.from, d.to)).filter((r) => r.source !== "simulation"));
@@ -6164,7 +6199,7 @@
         if (xl.length < 15e6) { attachments.push({ name: name + ".xlsx", base64: xl }); note += " y Excel con todas las lecturas."; } else note += ". El Excel de la semana pesa demasiado para el correo: descárgalo desde la app.";
       } catch (e) { note += ". No se pudo armar el Excel."; logProblem("informe", "Excel semanal: " + e.message); }
     }
-    return { w, name, full, mail: { subject: Wk.subject(w), text: Wk.text(w), html: Wk.html(w, { version: APP_VERSION, note, img: (id) => "cid:" + id }), images, attachments } };
+    return { w, name, full, mail: { subject: Wk.subject(w), text: Wk.text(w), html: Wk.html(w, { version: APP_VERSION, note, img: (id) => "cid:" + id }), images, attachments, poster, caption: Wk.caption(w) } };
   }
   /** Revisa si toca el informe semanal. Si el envío falla (sin internet, clave mala) lo reintenta cada 30 min. */
   async function weeklyCheck() {
@@ -8716,9 +8751,9 @@
     else if (dir.handle && dir.perm !== "granted") out.push({ id: "dirperm", level: "warn", title: "Confirma el permiso de la carpeta «" + dir.handle.name + "»", text: "Chrome pide confirmarlo para seguir guardando (elige «Permitir en cada visita»).", btn: ["Permitir guardar", "saveperm"] });
     let al = null;
     try { al = window.MonThermalUI && window.MonThermalUI.api ? await window.MonThermalUI.api("GET", "/api/alerts") : null; } catch (e) { al = null; }
-    if (al && al.alerts && !(al.alerts.email.enabled && al.alerts.email.hasPass) && !(al.alerts.telegram.enabled && al.alerts.telegram.hasToken && al.alerts.telegram.chatId)) out.push({ id: "chan", level: "warn", title: "Activa las alertas por correo o Telegram", text: "Hoy solo suenan en este computador. Falta la contraseña de aplicación de Gmail o el token del bot Bioteva_ops_bot.", btn: ["Configurar alertas", "go:datos"] });
+    if (al && al.alerts && !(al.alerts.email.enabled && al.alerts.email.hasPass) && !(al.alerts.telegram.enabled && al.alerts.telegram.hasToken && al.alerts.telegram.chatId)) out.push({ id: "chan", level: "warn", title: "Activa las alertas por correo o Telegram", text: "Hoy solo suenan en este computador. Falta la contraseña de aplicación de Gmail o el token del bot Bioteva_bot.", btn: ["Configurar alertas", "go:datos"] });
     else if (!al) out.push({ id: "svc", level: "info", title: "El servicio local no está corriendo", text: "Sin él no hay correos, Telegram ni vigilante que reabra la app. Se instala con el paquete y necesita Node.js.", btn: null });
-    if (al && al.alerts.weekly && al.alerts.weekly.enabled && !(al.alerts.email.user && al.alerts.email.hasPass)) out.push({ id: "weekly", level: "warn", title: "Falta un paso para recibir el informe semanal por correo", text: "Escribe la contraseña de aplicación de Gmail una sola vez; después el informe sale solo cada semana.", btn: ["Configurar correo", "go:datos"] });
+    if (al && al.alerts.weekly && al.alerts.weekly.enabled && !(al.alerts.email.user && al.alerts.email.hasPass) && !(al.alerts.telegram.hasToken && al.alerts.telegram.chatId)) out.push({ id: "weekly", level: "warn", title: "Falta un paso para recibir el informe semanal", text: "Escribe una sola vez la contraseña de aplicación de Gmail, o el token y el chat del bot de Telegram. Después el informe sale solo cada semana.", btn: ["Configurar envío", "go:datos"] });
     if (al) {
       try { const pw = await window.MonThermalUI.api("GET", "/api/power"); if (pw && pw.warnings && pw.warnings.length) out.unshift({ id: "power", level: "crit", title: "El computador se suspende y la app deja de leer", text: pw.warnings.join(" ") + " Se corrige con un toque.", btn: ["Dejar listo para cerrar la tapa", "lid"] }); } catch (e) { /* sin dato */ }
     }
@@ -9005,21 +9040,23 @@
         '<label class="f"><span>Contraseña de aplicación de esa cuenta</span><input id="alPass" type="password" autocomplete="new-password" placeholder="' + (em.hasPass ? "•••• guardada (deja vacío para conservarla)" : "16 letras, la crea Google") + '"></label>' +
       "</div>" +
       '<p class="hint">Gmail no deja usar la contraseña normal: en la cuenta que envía, activa la verificación en 2 pasos y crea una <b>contraseña de aplicación</b> (myaccount.google.com → Seguridad → Contraseñas de aplicaciones). Se guarda solo en este computador.</p>' +
-      '<h3 class="sub-h">Informe semanal por correo</h3>' +
-      (wk ? chk("wkOn", wk.enabled, "Enviar cada semana un informe con análisis, gráficas y Excel a <b>" + esc(em.to) + "</b>") +
+      '<h3 class="sub-h">Informe semanal</h3>' +
+      (wk ? chk("wkOn", wk.enabled, "Enviar cada semana el informe con análisis, gráficas y Excel") +
+        chk("wkMail", wk.email, "Por correo a <b>" + esc(em.to) + "</b>") + chk("wkTg", wk.telegram, "Por Telegram, al bot <b>" + esc(tg.bot || "Bioteva_bot") + "</b>: imagen resumen, PDF y Excel") +
         '<div class="grid-form"><label class="f"><span>Día</span><select id="wkDay">' + ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"].map((d, i) => '<option value="' + i + '"' + (i === wk.day ? " selected" : "") + ">" + d + "</option>").join("") + "</select></label>" +
         '<label class="f"><span>Hora</span><select id="wkHour">' + Array.from({ length: 24 }, (_, i) => '<option value="' + i + '"' + (i === wk.hour ? " selected" : "") + ">" + pad2(i) + ":00</option>").join("") + "</select></label></div>" +
-        '<p class="hint" id="wkInfo">' + (!wi ? "" : !wi.ready ? "<b>Falta un paso:</b> escribe arriba la cuenta Gmail que envía y su contraseña de aplicación, y toca «Guardar»." : !wi.enabled ? "Desactivado." : "Próximo informe: <b>" + esc(when(wi.due.next)) + "</b>" + (wi.sent ? "" : ". El de la semana pasada sale en los próximos 30 minutos, si hay lecturas.")) + (wi && wi.lastSent ? " · Último enviado: " + esc(when(wi.lastSent.ts)) : "") + "</p>" +
-        '<p class="hint">Usa el Gmail de arriba aunque «Enviar alertas por correo» esté apagado. Si el computador está apagado o sin internet a esa hora, sale cuando vuelva. La app debe estar abierta.</p>' +
+        '<p class="hint" id="wkInfo">' + (!wi ? "" : !wi.ready ? "<b>Falta un paso:</b> escribe la contraseña de aplicación de Gmail (arriba) o el token y el chat de Telegram (abajo), y toca «Guardar»." : !wi.enabled ? "Desactivado." : "Próximo informe: <b>" + esc(when(wi.due.next)) + "</b> por " + (wi.channels || []).map((c) => (c === "email" ? "correo" : "Telegram")).join(" y ") + (wi.sent ? "" : ". El de la semana pasada sale en los próximos 30 minutos, si hay lecturas.")) + (wi && wi.lastSent ? " · Último enviado: " + esc(when(wi.lastSent.ts)) : "") + "</p>" +
+        '<p class="hint">Sale aunque las alertas por correo o Telegram estén apagadas. Si el computador está apagado o sin internet a esa hora, sale cuando vuelva. La app debe estar abierta.</p>' +
         '<div class="row-actions"><button class="btn" type="button" id="wkSend">Enviar ahora (últimos 7 días)</button><button class="btn" type="button" id="wkView">Ver el informe sin enviarlo</button></div><span class="msg" id="wkMsg" role="status"></span>'
         : '<div class="banner warn">El programa instalado en este computador es de una versión anterior. Instala el paquete v31 o posterior para recibir el informe semanal; tus lecturas no se borran.</div>') +
-      '<h3 class="sub-h">Telegram</h3>' + chk("alTg", tg.enabled, "Enviar alertas por Telegram al bot <b>" + esc(tg.bot || "Bioteva_ops_bot") + "</b>") +
+      '<h3 class="sub-h">Telegram</h3>' + chk("alTg", tg.enabled, "Enviar alertas por Telegram al bot <b>" + esc(tg.bot || "Bioteva_bot") + "</b>") +
+      chk("alListen", tg.listen, "Responder en Telegram a «estado», «resumen» y «pendientes». <b>Déjalo apagado si otro agente ya usa este bot</b>: se quitarían los mensajes") +
       '<div class="grid-form">' +
         '<label class="f"><span>Token del bot (de @BotFather)</span><input id="alTok" type="password" autocomplete="off" placeholder="' + (tg.hasToken ? "•••• guardado (deja vacío para conservarlo)" : "123456789:AA…") + '"></label>' +
         '<label class="f"><span>Chat (número)</span><input id="alChat" inputmode="numeric" value="' + esc(String(tg.chatId || "")) + '" placeholder="se busca solo"></label>' +
       "</div>" +
-      '<p class="hint">1) En Telegram abre @BotFather → /mybots → ' + esc(tg.bot || "Bioteva_ops_bot") + " → API Token y pégalo aquí. 2) Escríbele cualquier mensaje al bot (desde tu cuenta o agrega el bot a un grupo). 3) Toca «Buscar chat».</p>" +
-      '<p class="hint">Además de las alertas, por Telegram/correo llega <b>cada día un resumen</b> (cifras por caja y hallazgos) y, cada 6 h, <b>lo que requiere tu atención</b>. En Telegram puedes escribirle al bot <b>estado</b>, <b>resumen</b> o <b>pendientes</b> y te responde.</p>' +
+      '<p class="hint">1) En Telegram abre @BotFather → /mybots → ' + esc(tg.bot || "Bioteva_bot") + " → API Token y pégalo aquí. 2) Escribe el número del chat. Si el bot ya lo usa el asistente de BioTeva, el token y el chat son los mismos (NOTIFY_TELEGRAM_TOKEN y NOTIFY_TELEGRAM_CHAT_IDS de su archivo de claves). Si es un bot nuevo, escríbele un mensaje y toca «Buscar chat».</p>" +
+      '<p class="hint">Además de las alertas, por Telegram/correo llega <b>cada día un resumen</b> (cifras por caja y hallazgos) y, cada 6 h, <b>lo que requiere tu atención</b>. Para esto, activa la casilla de alertas del canal.</p>' +
       '<div class="row-actions"><button class="btn primary" type="button" id="alSave">Guardar</button><button class="btn" type="button" id="alSum">Enviar resumen de hoy</button><button class="btn" type="button" id="alFind">Buscar chat</button><button class="btn" type="button" id="alTestTg">Probar Telegram</button><button class="btn" type="button" id="alTest">Probar correo y aviso</button></div>' +
       '<span class="msg" id="alMsg" role="status"></span>' +
       (a.log && a.log.length ? '<h3 class="sub-h">Últimas alertas</h3><ul class="plain">' + a.log.slice().reverse().slice(0, 8).map((x) => "<li>" + esc(fmtWhen(x.ts)) + " · <b>" + esc(x.title) + "</b>" + (x.email ? " · correo " + esc(x.email) : "") + (x.telegram ? " · Telegram " + esc(x.telegram) : "") + "</li>").join("") + "</ul>" : "") +
@@ -9028,7 +9065,8 @@
     const save = async () => {
       const body = { desktop: $("#alDesk").checked, noReliableHours: Number($("#alHours").value), watchdog: { enabled: $("#alWd").checked, relaunch: $("#alRel").checked },
         email: { enabled: $("#alEm").checked, to: $("#alTo").value.trim(), user: $("#alUser").value.trim(), from: $("#alUser").value.trim() }, telegram: { enabled: $("#alTg").checked, chatId: $("#alChat").value.trim() } };
-      if (wk) body.weekly = { enabled: $("#wkOn").checked, day: Number($("#wkDay").value), hour: Number($("#wkHour").value) };
+      body.telegram.listen = $("#alListen").checked;
+      if (wk) body.weekly = { enabled: $("#wkOn").checked, email: $("#wkMail").checked, telegram: $("#wkTg").checked, day: Number($("#wkDay").value), hour: Number($("#wkHour").value) };
       if ($("#alPass").value.trim()) body.email.pass = $("#alPass").value.trim();
       if ($("#alTok").value.trim()) body.telegram.token = $("#alTok").value.trim();
       await api("PUT", "/api/alerts", body);
@@ -9037,7 +9075,7 @@
     if (wk) {
       const wm = (t, cls) => { const m = $("#wkMsg"); if (m) { m.textContent = t; m.className = "msg " + (cls || ""); } };
       const work = async (btn, fn) => { btn.disabled = true; wm("Preparando el informe…"); try { await fn(); } catch (e) { wm(e.message, "crit"); } finally { btn.disabled = false; } };
-      $("#wkSend").addEventListener("click", (ev) => work(ev.currentTarget, async () => { await save(); const r = await buildWeekly(...last7()); wm("Enviando…"); const s = await api("POST", "/api/weekly", r.mail); if (s.ok) await saveWeekly(r); wm(s.ok ? "Informe enviado a " + s.to + ". Revisa también la carpeta de spam." : s.error, s.ok ? "good" : "crit"); }));
+      $("#wkSend").addEventListener("click", (ev) => work(ev.currentTarget, async () => { await save(); const r = await buildWeekly(...last7()); wm("Enviando…"); const s = await api("POST", "/api/weekly", r.mail); if (s.ok) await saveWeekly(r); const ch = (s.sent || []).map((c) => (c === "email" ? "correo (" + s.to + "; mira también en spam)" : "Telegram")).join(" y "); wm((ch ? "Informe enviado por " + ch + ". " : "") + (s.error || ""), s.ok ? "good" : "crit"); }));
       $("#wkView").addEventListener("click", (ev) => work(ev.currentTarget, async () => { const r = await buildWeekly(...last7()); download(new Blob([r.full], { type: "text/html" }), r.name + ".html"); wm("Informe descargado: ábrelo desde Descargas.", "good"); }));
     }
     $("#alFind").addEventListener("click", async () => {
@@ -9048,7 +9086,7 @@
       } catch (e) { msg(e.message, "crit"); }
     });
     $("#alSum").addEventListener("click", async () => { try { await save(); const r = await sendSummary("daily", null, await dailySummaryText(L.dayKey(Date.now()))); msg(r ? "Resumen enviado (Telegram: " + (r.telegram || "no configurado") + " · correo: " + (r.email || "no configurado") + ")." : "El servicio local no responde.", r ? "good" : "crit"); } catch (e) { msg(e.message, "crit"); } });
-    $("#alTestTg").addEventListener("click", async () => { try { await save(); const r = await api("POST", "/api/alerts/test", { channel: "telegram" }); msg(r.ok ? "Mensaje de prueba enviado a Telegram." : r.error, r.ok ? "good" : "crit"); } catch (e) { msg(e.message, "crit"); } });
+    $("#alTestTg").addEventListener("click", async () => { try { await save(); const r = await api("POST", "/api/alerts/test", { channel: "telegram" }); msg(r.ok ? "Mensaje de prueba enviado por @" + (r.bot || "el bot") + "." : r.error, r.ok ? "good" : "crit"); } catch (e) { msg(e.message, "crit"); } });
     $("#alTest").addEventListener("click", async () => { try { await save(); const r = await api("POST", "/api/alerts/test", {}); msg(r.ok ? "Correo de prueba enviado a " + $("#alTo").value + " (y aviso en el computador)." : r.error, r.ok ? "good" : "crit"); } catch (e) { msg(e.message, "crit"); } });
   }
 
@@ -9671,7 +9709,7 @@
 
   async function gw(method, path, body) {
     const ctl = new AbortController();
-    const to = setTimeout(() => ctl.abort(), /^POST/.test(method) && path === "/api/weekly" ? 200000 : /^\/api\/(weekly|summary|alerts\/test|telegram)/.test(path) ? 30000 : 4000); // enviar correo tarda más
+    const to = setTimeout(() => ctl.abort(), /^POST/.test(method) && path === "/api/weekly" ? 330000 : /^\/api\/(weekly|summary|alerts\/test|telegram)/.test(path) ? 30000 : 4000); // enviar correo tarda más
     try {
       const r = await fetch(GW + path, { method, headers: { "content-type": "application/json", "x-bioteva": "1" }, body: body ? JSON.stringify(body) : undefined, signal: ctl.signal });
       const j = await r.json().catch(() => ({}));
