@@ -113,7 +113,7 @@
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
   }
   // Versión de la app (cámbiala junto con VERSION de sw.js al publicar).
-  const APP_VERSION = "v30", APP_DATE = "29-dic-2026";
+  const APP_VERSION = "v31", APP_DATE = "30-dic-2026";
   const BACKUP_URL = "http://127.0.0.1:4479/api/backup";
   const u8ToB64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
   /**
@@ -333,6 +333,62 @@
       }
     } catch (e) { logProblem("resumen", "No se pudo armar el resumen: " + e.message); }
   }
+
+  /**
+   * Informe semanal: analiza los 7 días, dibuja las gráficas y arma el correo, el informe completo (HTML con
+   * todo adentro) y el Excel. Lee un día a la vez para no llenar la memoria con las lecturas de dos semanas.
+   */
+  async function buildWeekly(from, to) {
+    const Wk = window.MonWeekly, S = App.settings, now = Date.now(), days = [], prev = [];
+    const load = async (t, n, out) => { for (let i = 0; i < n; i++) { const d = new Date(t), k = L.dayKey(new Date(d.getFullYear(), d.getMonth(), d.getDate() + i).getTime()), b = L.dayBounds(k); out.push(Wk.day(await App.store.readingsRange(b.from, b.to), App.sensors, S, k)); } };
+    const f = new Date(from);
+    await load(from, 7, days);
+    await load(new Date(f.getFullYear(), f.getMonth(), f.getDate() - 7).getTime(), 7, prev);
+    let dv = null;
+    try { dv = await window.MonThermalUI.api("GET", "/api/weekly/events?from=" + from + "&to=" + to); } catch (e) { /* sin servicio local: el informe sale sin equipos */ }
+    const events = (await App.store.eventsRange(from, to)).filter((e) => e.source !== "simulation");
+    const w = Wk.week(days, prev, App.sensors, S, { now, from, to, events, devices: dv ? dv.events.filter((e) => e.box_id !== "alertas" || e.reason === "ALERTA") : [], boxNames: dv ? dv.names : {}, devicesCut: !!(dv && dv.cut) });
+    const images = Wk.charts(w).map((g) => {
+      const c = document.createElement("canvas"); c.width = g.w * 2; c.height = g.h * 2;
+      const x = c.getContext("2d"); x.scale(2, 2); g.draw(x);
+      return { cid: g.id, base64: c.toDataURL("image/png").split(",")[1] };
+    });
+    const full = Wk.html(w, { full: true, version: APP_VERSION, img: (id) => "data:image/png;base64," + images.find((i) => i.cid === id).base64 });
+    const name = "bioteva-monitor_semana_" + L.dayKey(from), attachments = [{ name: name + ".html", base64: u8ToB64(new TextEncoder().encode(full)) }];
+    let note = "Adjuntos: informe completo (HTML)";
+    if (w.total) {
+      try {
+        const rs = []; for (const d of days) rs.push(...(await App.store.readingsRange(d.from, d.to)).filter((r) => r.source !== "simulation"));
+        const xl = u8ToB64(new Uint8Array(await buildWorkbook(rs.sort((a, b) => a.ts - b.ts), events.sort((a, b) => a.ts - b.ts), App.sensors, S, from, Math.min(to, now))));
+        if (xl.length < 15e6) { attachments.push({ name: name + ".xlsx", base64: xl }); note += " y Excel con todas las lecturas."; } else note += ". El Excel de la semana pesa demasiado para el correo: descárgalo desde la app.";
+      } catch (e) { note += ". No se pudo armar el Excel."; logProblem("informe", "Excel semanal: " + e.message); }
+    }
+    return { w, name, full, mail: { subject: Wk.subject(w), text: Wk.text(w), html: Wk.html(w, { version: APP_VERSION, note, img: (id) => "cid:" + id }), images, attachments } };
+  }
+  /** Revisa si toca el informe semanal. Si el envío falla (sin internet, clave mala) lo reintenta cada 30 min. */
+  async function weeklyCheck() {
+    if (App.weeklyBusy) return null;
+    App.weeklyBusy = true;
+    try {
+      const api = window.MonThermalUI && window.MonThermalUI.api;
+      let i = null;
+      try { i = api ? await api("GET", "/api/weekly") : null; } catch (e) { return null; }
+      if (!i || !i.enabled || !i.ready || i.sent || (await App.store.countReadings()) === 0) return null;
+      const r = await buildWeekly(i.due.from, i.due.to);
+      // Sin lecturas puede ser otra ventana de la app con su propia base: se le da tiempo a la que sí tiene datos.
+      if (!r.w.total && Date.now() - i.due.at < 6 * HOUR) return null;
+      const s = await api("POST", "/api/weekly", Object.assign({ key: i.due.key }, r.mail));
+      if (!s.ok && !s.busy) logProblem("informe", "No se envió el informe semanal: " + s.error);
+      if (s.ok && !s.skipped) await saveWeekly(r);
+      return s;
+    } catch (e) { logProblem("informe", "No se pudo enviar el informe semanal: " + e.message); return { ok: false, error: e.message }; } finally { App.weeklyBusy = false; }
+  }
+  /** Deja copia del informe en la carpeta de reportes del computador. */
+  async function saveWeekly(r) {
+    const files = [{ name: r.name + ".html", text: r.full }];
+    try { await writeToSaveDir(files); } catch (e) { try { await window.MonThermalUI.api("POST", "/api/backup", { files }); } catch (e2) { /* ya se envió por correo */ } }
+  }
+  const last7 = () => { const d = new Date(), a = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 6).getTime(); return [a, L.dayBounds(L.dayKey(d.getTime())).to]; };
 
   /** Una copia al día (y al actualizar la versión). Si el servicio local no está, lo reintenta luego. */
   async function autoBackupCheck(reason) {
@@ -2861,6 +2917,7 @@
     try { al = window.MonThermalUI && window.MonThermalUI.api ? await window.MonThermalUI.api("GET", "/api/alerts") : null; } catch (e) { al = null; }
     if (al && al.alerts && !(al.alerts.email.enabled && al.alerts.email.hasPass) && !(al.alerts.telegram.enabled && al.alerts.telegram.hasToken && al.alerts.telegram.chatId)) out.push({ id: "chan", level: "warn", title: "Activa las alertas por correo o Telegram", text: "Hoy solo suenan en este computador. Falta la contraseña de aplicación de Gmail o el token del bot Bioteva_ops_bot.", btn: ["Configurar alertas", "go:datos"] });
     else if (!al) out.push({ id: "svc", level: "info", title: "El servicio local no está corriendo", text: "Sin él no hay correos, Telegram ni vigilante que reabra la app. Se instala con el paquete y necesita Node.js.", btn: null });
+    if (al && al.alerts.weekly && al.alerts.weekly.enabled && !(al.alerts.email.user && al.alerts.email.hasPass)) out.push({ id: "weekly", level: "warn", title: "Falta un paso para recibir el informe semanal por correo", text: "Escribe la contraseña de aplicación de Gmail una sola vez; después el informe sale solo cada semana.", btn: ["Configurar correo", "go:datos"] });
     if (al) {
       try { const pw = await window.MonThermalUI.api("GET", "/api/power"); if (pw && pw.warnings && pw.warnings.length) out.unshift({ id: "power", level: "crit", title: "El computador se suspende y la app deja de leer", text: pw.warnings.join(" ") + " Se corrige con un toque.", btn: ["Dejar listo para cerrar la tapa", "lid"] }); } catch (e) { /* sin dato */ }
     }
@@ -3129,7 +3186,10 @@
       host.innerHTML = '<div class="banner warn">El servicio local (puerto 4479) no responde' + (err ? " (" + esc(err) + ")" : "") + ". Las alertas por correo y Telegram, el aviso con sonido en el computador y el vigilante que reabre la app necesitan ese servicio: se instala con el paquete y requiere Node.js. La app igual avisa con sonido mientras esté abierta.</div>";
       return;
     }
-    const al = a.alerts, em = al.email, tg = al.telegram, w = al.watchdog;
+    const al = a.alerts, em = al.email, tg = al.telegram, w = al.watchdog, wk = al.weekly;
+    let wi = null;
+    try { wi = wk ? await api("GET", "/api/weekly") : null; } catch (e) { /* servicio de una versión anterior */ }
+    const when = (t) => new Date(t).toLocaleDateString("es-CO", { weekday: "long", day: "numeric", month: "long" }) + ", " + fmtHour(t);
     const chk = (id, on, txt) => '<label class="f inline"><input type="checkbox" id="' + id + '"' + (on ? " checked" : "") + "> <span>" + txt + "</span></label>";
     host.innerHTML =
       '<p class="hint">Se avisa cuando: la temperatura sale de <b>tus límites</b> (Ajustes → Sensores y límites), un sensor pasa varias horas sin lecturas confiables, la cámara falla o el monitoreo se detiene. Cada aviso se repite como máximo una vez por hora.</p>' +
@@ -3140,10 +3200,18 @@
       '<h3 class="sub-h">Correo</h3>' + chk("alEm", em.enabled, "Enviar alertas por correo") +
       '<div class="grid-form">' +
         '<label class="f"><span>Enviar a</span><input id="alTo" type="email" multiple value="' + esc(em.to) + '"></label>' +
-        '<label class="f"><span>Cuenta Gmail que envía</span><input id="alUser" type="email" placeholder="cuenta@gmail.com" value="' + esc(em.user) + '"></label>' +
+        '<label class="f"><span>Cuenta Gmail que envía</span><input id="alUser" type="email" placeholder="cuenta@gmail.com" value="' + esc(em.user || (em.hasPass ? "" : "insectableproject@gmail.com")) + '"></label>' +
         '<label class="f"><span>Contraseña de aplicación de esa cuenta</span><input id="alPass" type="password" autocomplete="new-password" placeholder="' + (em.hasPass ? "•••• guardada (deja vacío para conservarla)" : "16 letras, la crea Google") + '"></label>' +
       "</div>" +
       '<p class="hint">Gmail no deja usar la contraseña normal: en la cuenta que envía, activa la verificación en 2 pasos y crea una <b>contraseña de aplicación</b> (myaccount.google.com → Seguridad → Contraseñas de aplicaciones). Se guarda solo en este computador.</p>' +
+      '<h3 class="sub-h">Informe semanal por correo</h3>' +
+      (wk ? chk("wkOn", wk.enabled, "Enviar cada semana un informe con análisis, gráficas y Excel a <b>" + esc(em.to) + "</b>") +
+        '<div class="grid-form"><label class="f"><span>Día</span><select id="wkDay">' + ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"].map((d, i) => '<option value="' + i + '"' + (i === wk.day ? " selected" : "") + ">" + d + "</option>").join("") + "</select></label>" +
+        '<label class="f"><span>Hora</span><select id="wkHour">' + Array.from({ length: 24 }, (_, i) => '<option value="' + i + '"' + (i === wk.hour ? " selected" : "") + ">" + pad2(i) + ":00</option>").join("") + "</select></label></div>" +
+        '<p class="hint" id="wkInfo">' + (!wi ? "" : !wi.ready ? "<b>Falta un paso:</b> escribe arriba la cuenta Gmail que envía y su contraseña de aplicación, y toca «Guardar»." : !wi.enabled ? "Desactivado." : "Próximo informe: <b>" + esc(when(wi.due.next)) + "</b>" + (wi.sent ? "" : ". El de la semana pasada sale en los próximos 30 minutos, si hay lecturas.")) + (wi && wi.lastSent ? " · Último enviado: " + esc(when(wi.lastSent.ts)) : "") + "</p>" +
+        '<p class="hint">Usa el Gmail de arriba aunque «Enviar alertas por correo» esté apagado. Si el computador está apagado o sin internet a esa hora, sale cuando vuelva. La app debe estar abierta.</p>' +
+        '<div class="row-actions"><button class="btn" type="button" id="wkSend">Enviar ahora (últimos 7 días)</button><button class="btn" type="button" id="wkView">Ver el informe sin enviarlo</button></div><span class="msg" id="wkMsg" role="status"></span>'
+        : '<div class="banner warn">El programa instalado en este computador es de una versión anterior. Instala el paquete v31 o posterior para recibir el informe semanal; tus lecturas no se borran.</div>') +
       '<h3 class="sub-h">Telegram</h3>' + chk("alTg", tg.enabled, "Enviar alertas por Telegram al bot <b>" + esc(tg.bot || "Bioteva_ops_bot") + "</b>") +
       '<div class="grid-form">' +
         '<label class="f"><span>Token del bot (de @BotFather)</span><input id="alTok" type="password" autocomplete="off" placeholder="' + (tg.hasToken ? "•••• guardado (deja vacío para conservarlo)" : "123456789:AA…") + '"></label>' +
@@ -3159,11 +3227,18 @@
     const save = async () => {
       const body = { desktop: $("#alDesk").checked, noReliableHours: Number($("#alHours").value), watchdog: { enabled: $("#alWd").checked, relaunch: $("#alRel").checked },
         email: { enabled: $("#alEm").checked, to: $("#alTo").value.trim(), user: $("#alUser").value.trim(), from: $("#alUser").value.trim() }, telegram: { enabled: $("#alTg").checked, chatId: $("#alChat").value.trim() } };
+      if (wk) body.weekly = { enabled: $("#wkOn").checked, day: Number($("#wkDay").value), hour: Number($("#wkHour").value) };
       if ($("#alPass").value.trim()) body.email.pass = $("#alPass").value.trim();
       if ($("#alTok").value.trim()) body.telegram.token = $("#alTok").value.trim();
       await api("PUT", "/api/alerts", body);
     };
-    $("#alSave").addEventListener("click", async () => { try { await save(); msg("Guardado.", "good"); setTimeout(renderAlertsPanel, 800); } catch (e) { msg(e.message, "crit"); } });
+    $("#alSave").addEventListener("click", async () => { try { await save(); msg("Guardado.", "good"); setTimeout(renderAlertsPanel, 800); setTimeout(() => weeklyCheck(), 5000); } catch (e) { msg(e.message, "crit"); } });
+    if (wk) {
+      const wm = (t, cls) => { const m = $("#wkMsg"); if (m) { m.textContent = t; m.className = "msg " + (cls || ""); } };
+      const work = async (btn, fn) => { btn.disabled = true; wm("Preparando el informe…"); try { await fn(); } catch (e) { wm(e.message, "crit"); } finally { btn.disabled = false; } };
+      $("#wkSend").addEventListener("click", (ev) => work(ev.currentTarget, async () => { await save(); const r = await buildWeekly(...last7()); wm("Enviando…"); const s = await api("POST", "/api/weekly", r.mail); if (s.ok) await saveWeekly(r); wm(s.ok ? "Informe enviado a " + s.to + ". Revisa también la carpeta de spam." : s.error, s.ok ? "good" : "crit"); }));
+      $("#wkView").addEventListener("click", (ev) => work(ev.currentTarget, async () => { const r = await buildWeekly(...last7()); download(new Blob([r.full], { type: "text/html" }), r.name + ".html"); wm("Informe descargado: ábrelo desde Descargas.", "good"); }));
+    }
     $("#alFind").addEventListener("click", async () => {
       try { await save(); const r = await api("POST", "/api/telegram/find-chat", {}); if (!r.ok) return msg(r.error, "crit");
         if (!r.chats.length) return msg("Aún no hay mensajes: escríbele al bot desde Telegram y vuelve a tocar «Buscar chat».", "warn");
@@ -3707,6 +3782,8 @@
     setInterval(() => autoBackupCheck(), 30 * 60000);
     setTimeout(() => summaryCheck(), 90000);
     setInterval(() => summaryCheck(), 30 * 60000);
+    setTimeout(() => weeklyCheck(), 150000);
+    setInterval(() => weeklyCheck(), 30 * 60000);
 
     $$("#tabs .tab, #bottomNav button, #sideNav button").forEach((t) => t.addEventListener("click", () => showView(t.dataset.view)));
     $$("[data-nav]").forEach((a) => a.addEventListener("click", (ev) => { ev.preventDefault(); showView(a.dataset.nav); }));
