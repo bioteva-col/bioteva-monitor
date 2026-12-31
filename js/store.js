@@ -163,16 +163,30 @@
         return req(store("readings").index("source").count(IDBKeyRange.only("simulation"))).then(function (n) { return n > 0; });
       },
 
-      /** Respaldo completo (sin fotos) para mover los datos a otro equipo/navegador. */
-      exportBackup: function () {
-        return Promise.all([getAll(store("kv")), getAll(store("readings")), getAll(store("events")), getAll(store("reports"))]).then(function (r) {
-          return { app: "bioteva-monitor", version: 1, exportedAt: Date.now(), kv: r[0], readings: r[1], events: r[2], reports: r[3] };
+      /** Marca de tiempo de la primera lectura (null si no hay). */
+      firstTs: function () {
+        return new Promise(function (resolve, reject) {
+          var r = store("readings").index("ts").openKeyCursor();
+          r.onsuccess = function () { resolve(r.result ? r.result.key : null); };
+          r.onerror = function () { reject(r.error); };
+        });
+      },
+      countRange: function (from, to) { return req(store("readings").index("ts").count(IDBKeyRange.bound(from, to))); },
+      /** Respaldo por partes: ajustes y reportes aparte; las lecturas, un día a la vez (toda la historia junta tumbaba la app). */
+      exportSettings: function () {
+        return Promise.all([getAll(store("kv")), getAll(store("reports"))]).then(function (r) {
+          return { app: "bioteva-monitor", version: 2, exportedAt: Date.now(), kv: r[0].filter(function (x) { return x.k !== "saveDir"; }), reports: r[1] };
+        });
+      },
+      exportRange: function (from, to) {
+        return Promise.all([this.readingsRange(from, to), this.eventsRange(from, to)]).then(function (r) {
+          return { app: "bioteva-monitor", version: 2, from: from, to: to, readings: r[0], events: r[1] };
         });
       },
       importBackup: function (data) {
         if (!data || data.app !== "bioteva-monitor") return Promise.reject(new Error("El archivo no es un respaldo de BioTeva Monitor."));
         var tx = db.transaction(["kv", "readings", "events", "reports"], "readwrite");
-        (data.kv || []).forEach(function (x) { tx.objectStore("kv").put(x); });
+        (data.kv || []).filter(function (x) { return x.k !== "saveDir" && x.k !== "lastPcBackup"; }).forEach(function (x) { tx.objectStore("kv").put(x); });
         (data.readings || []).forEach(function (x) { tx.objectStore("readings").put(x); });
         (data.events || []).forEach(function (x) { tx.objectStore("events").put(x); });
         (data.reports || []).forEach(function (x) { tx.objectStore("reports").put(x); });

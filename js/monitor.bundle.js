@@ -3289,6 +3289,26 @@
    *  capture: { captureStatus: "ok"|"camera_error", fields: { key: { text, confidence } }, contrast,
    *             imageChangeScore, referenceDiffScore, cameraLabel, error }
    */
+  /** Sumas por hora del día de un sensor: permite promediar varios días sin tener todas las lecturas en memoria. */
+  function hourSums(rows, sensorId) {
+    var acc = Array.from({ length: 24 }, function () { return { tempIn: [0, 0], tempOut: [0, 0], humidity: [0, 0], n: 0 }; });
+    rows.forEach(function (r) {
+      if (r.sensorId !== sensorId || r.source === "simulation") return;
+      var a = acc[new Date(r.ts).getHours()], any = false;
+      ["tempIn", "tempOut", "humidity"].forEach(function (k) { if (r[k] != null && isFinite(r[k])) { a[k][0] += r[k]; a[k][1]++; any = true; } });
+      if (any) a.n++;
+    });
+    return acc;
+  }
+  function hourMeans(list) {
+    return Array.from({ length: 24 }, function (_, h) {
+      var out = { h: h, n: 0 };
+      ["tempIn", "tempOut", "humidity"].forEach(function (k) { var s = 0, c = 0; list.forEach(function (a) { s += a[h][k][0]; c += a[h][k][1]; }); out[k] = c ? s / c : null; });
+      list.forEach(function (a) { out.n += a[h].n; });
+      return out;
+    });
+  }
+
   function processCycle(ctx) {
     var S = ctx.settings, sensor = ctx.sensor, cap = ctx.capture || {}, now = ctx.now, history = ctx.history || [];
     var cal = sensor.calibration, name = sensor.name, intervalMs = maxIntervalSec(S) * 1000;
@@ -4326,7 +4346,7 @@
     isReliable: isReliable,
     validateField: validateField,
     rangeOf: rangeOf,
-    processCycle: processCycle,
+    processCycle: processCycle, hourSums: hourSums, hourMeans: hourMeans,
     currentStatus: currentStatus,
     describe: describe,
     dailySummary: dailySummary,
@@ -5041,16 +5061,30 @@
         return req(store("readings").index("source").count(IDBKeyRange.only("simulation"))).then(function (n) { return n > 0; });
       },
 
-      /** Respaldo completo (sin fotos) para mover los datos a otro equipo/navegador. */
-      exportBackup: function () {
-        return Promise.all([getAll(store("kv")), getAll(store("readings")), getAll(store("events")), getAll(store("reports"))]).then(function (r) {
-          return { app: "bioteva-monitor", version: 1, exportedAt: Date.now(), kv: r[0], readings: r[1], events: r[2], reports: r[3] };
+      /** Marca de tiempo de la primera lectura (null si no hay). */
+      firstTs: function () {
+        return new Promise(function (resolve, reject) {
+          var r = store("readings").index("ts").openKeyCursor();
+          r.onsuccess = function () { resolve(r.result ? r.result.key : null); };
+          r.onerror = function () { reject(r.error); };
+        });
+      },
+      countRange: function (from, to) { return req(store("readings").index("ts").count(IDBKeyRange.bound(from, to))); },
+      /** Respaldo por partes: ajustes y reportes aparte; las lecturas, un día a la vez (toda la historia junta tumbaba la app). */
+      exportSettings: function () {
+        return Promise.all([getAll(store("kv")), getAll(store("reports"))]).then(function (r) {
+          return { app: "bioteva-monitor", version: 2, exportedAt: Date.now(), kv: r[0].filter(function (x) { return x.k !== "saveDir"; }), reports: r[1] };
+        });
+      },
+      exportRange: function (from, to) {
+        return Promise.all([this.readingsRange(from, to), this.eventsRange(from, to)]).then(function (r) {
+          return { app: "bioteva-monitor", version: 2, from: from, to: to, readings: r[0], events: r[1] };
         });
       },
       importBackup: function (data) {
         if (!data || data.app !== "bioteva-monitor") return Promise.reject(new Error("El archivo no es un respaldo de BioTeva Monitor."));
         var tx = db.transaction(["kv", "readings", "events", "reports"], "readwrite");
-        (data.kv || []).forEach(function (x) { tx.objectStore("kv").put(x); });
+        (data.kv || []).filter(function (x) { return x.k !== "saveDir" && x.k !== "lastPcBackup"; }).forEach(function (x) { tx.objectStore("kv").put(x); });
         (data.readings || []).forEach(function (x) { tx.objectStore("readings").put(x); });
         (data.events || []).forEach(function (x) { tx.objectStore("events").put(x); });
         (data.reports || []).forEach(function (x) { tx.objectStore("reports").put(x); });
@@ -5952,49 +5986,121 @@
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
   }
   // Versión de la app (cámbiala junto con VERSION de sw.js al publicar).
-  const APP_VERSION = "v32", APP_DATE = "30-dic-2026";
+  const APP_VERSION = "v33", APP_DATE = "31-dic-2026";
   const BACKUP_URL = "http://127.0.0.1:4479/api/backup";
   const u8ToB64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
-  /**
-   * Copia de seguridad en una CARPETA DEL COMPUTADOR (vía el servicio local de las lámparas):
-   * respaldo completo (JSON, se restaura en la app) + Excel de los últimos 30 días para revisar las
-   * lecturas. No depende del navegador: sobrevive a actualizaciones, reinstalaciones o a borrar Chrome.
-   */
-  async function saveBackupToPc(reason) {
-    const now = Date.now(), data = await App.store.exportBackup();
-    data.appVersion = APP_VERSION; data.reason = reason;
-    const from = now - 30 * DAY;
-    const rs = data.readings.filter((r) => r.ts >= from).sort((a, b) => a.ts - b.ts || (a.sensorId < b.sensorId ? -1 : 1));
-    const es = data.events.filter((e) => e.ts >= from).sort((a, b) => a.ts - b.ts);
-    const base = "bioteva-monitor_" + stamp() + "_" + String(reason).replace(/[^\w-]/g, "");
-    const files = [{ name: base + ".json", text: JSON.stringify(data) }];
-    try { const y = L.dayKey(now - DAY); files.push({ name: "bioteva-monitor_" + y + "_reporte.html", text: await buildDayReportHtml(y) }); } catch (e) { /* sin reporte */ }
-    try { files.push({ name: base + ".xlsx", base64: u8ToB64(new Uint8Array(await buildWorkbook(rs, es, App.sensors, App.settings, from, now))) }); } catch (e) { /* sin Excel: queda el JSON */ }
-    files.push({ name: "bioteva-monitor_" + stamp() + "_problemas.html", text: await buildProblemsHtml(7) });
-    try { files.push({ name: "bioteva-monitor_" + stamp() + "_diagnostico.json", text: JSON.stringify(await buildDiagnostics()) }); } catch (e) { /* opcional */ }
-    let folderName = null, folderErr = null;
-    try { folderName = await writeToSaveDir(files); } catch (e) { folderErr = e.message; }
-    if (folderName) {
-      const info = { ts: now, reason, dir: "carpeta «" + folderName + "»", files: files.map((f) => f.name), readings: data.readings.length };
-      await App.store.setKV("lastPcBackup", info);
-      App.backupError = null; App.backupDirOk = true;
-      if (window.MonThermalUI && window.MonThermalUI.online) fetch(BACKUP_URL, { method: "POST", headers: { "content-type": "application/json", "x-bioteva": "1" }, body: JSON.stringify({ files }) }).catch(() => {});
-      return info;
+  /** Tareas pesadas: si la app se cae a mitad de una, al reabrir se sabe cuál fue y no se repite en bucle. */
+  const taskGet = (k) => { try { return JSON.parse(localStorage.getItem(k) || "null"); } catch (e) { return null; } };
+  const taskSet = (k, v) => { try { if (v) localStorage.setItem(k, JSON.stringify(v)); else localStorage.removeItem(k); } catch (e) { /* sin localStorage */ } };
+  async function heavyTask(name, fn) {
+    taskSet("bt-task", { name, ts: Date.now() });
+    try { const r = await fn(); const f = taskGet("bt-task-fail"); if (f && f.name === name) taskSet("bt-task-fail", null); return r; } finally { taskSet("bt-task", null); }
+  }
+  const taskBlocked = (name) => { const f = taskGet("bt-task-fail"); return !!(f && f.name === name && f.n >= 2 && Date.now() - f.ts < 12 * HOUR); };
+  const gzip = async (text) => new Uint8Array(await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer());
+  /** Días con lecturas, del más antiguo a hoy. */
+  async function daysWithData() {
+    const out = [], now = Date.now();
+    let t = await App.store.firstTs();
+    while (t != null && t <= now) { const k = L.dayKey(t), b = L.dayBounds(k); if (await App.store.countRange(b.from, b.to)) out.push({ k, from: b.from, to: b.to }); t = b.to + 1; }
+    return out;
+  }
+  /** Copia completa en un archivo comprimido: una línea con los ajustes y una por cada día. */
+  async function fullBackupBlob() {
+    const cs = new CompressionStream("gzip"), blob = new Response(cs.readable).blob(), w = cs.writable.getWriter(), enc = new TextEncoder();
+    await w.write(enc.encode(JSON.stringify(await App.store.exportSettings()) + "\n"));
+    for (const d of await daysWithData()) await w.write(enc.encode(JSON.stringify(await App.store.exportRange(d.from, d.to)) + "\n"));
+    await w.close();
+    return blob;
+  }
+  /** Restaura una o varias copias (.json antiguas o .json.gz nuevas) sin abrirlas enteras. */
+  async function restoreFiles(files) {
+    const sum = { readings: 0, events: 0 };
+    const eat = async (o) => { const r = await App.store.importBackup(o); sum.readings += r.readings; sum.events += r.events; };
+    for (const f of Array.from(files)) {
+      let s = f.stream();
+      if (/\.gz$/i.test(f.name)) s = s.pipeThrough(new DecompressionStream("gzip"));
+      const rd = s.pipeThrough(new TextDecoderStream()).getReader();
+      let parts = [], first = true, whole = false;
+      for (;;) {
+        const { value, done } = await rd.read();
+        if (done) break;
+        let chunk = value, i;
+        if (first) { first = false; chunk = chunk.replace(/^\uFEFF/, ""); }
+        while (!whole && (i = chunk.indexOf("\n")) >= 0) {
+          const line = parts.concat(chunk.slice(0, i)).join("");
+          let o = null;
+          try { o = line.trim() ? JSON.parse(line) : null; } catch (e) { whole = true; break; } // .json con sangría: se junta entero
+          parts = []; chunk = chunk.slice(i + 1);
+          if (o) await eat(o);
+        }
+        parts.push(chunk);
+      }
+      const rest = parts.join("");
+      if (rest.trim()) await eat(JSON.parse(rest));
     }
-    const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 60000);
+    App.hourCache = {};
+    return sum;
+  }
+  /**
+   * Copia de seguridad en una CARPETA DEL COMPUTADOR (la elegida y/o la del servicio local). Un archivo comprimido
+   * por día (los días ya cerrados se guardan una sola vez), los ajustes, un Excel de 7 días y los reportes.
+   * Se lee un día a la vez: juntar toda la historia en un solo archivo llenaba la memoria y cerraba la app.
+   */
+  function saveBackupToPc(reason) {
+    if (!App.backupRun) App.backupRun = heavyTask("copia", () => runBackup(reason)).finally(() => { App.backupRun = null; });
+    return App.backupRun;
+  }
+  async function runBackup(reason) {
+    const now = Date.now(), targets = [], errs = [], saved = [];
     try {
-      const r = await fetch(BACKUP_URL, { method: "POST", headers: { "content-type": "application/json", "x-bioteva": "1" }, body: JSON.stringify({ files }), signal: ctl.signal });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
-      const info = { ts: now, reason, dir: j.dir, files: j.saved, readings: data.readings.length };
-      await App.store.setKV("lastPcBackup", info);
-      App.backupError = null; App.backupDirOk = true;
-      return info;
-    } catch (e) {
-      const m = e.name === "AbortError" ? "tardó demasiado" : /fetch/i.test(e.message) ? "no hay carpeta elegida ni servicio local (puerto 4479)" : e.message;
-      logProblem("guardado", "No se guardó la copia diaria: " + (folderErr && folderErr !== "no hay carpeta elegida" ? folderErr : m));
-      throw new Error(folderErr && folderErr !== "no hay carpeta elegida" ? folderErr : m);
-    } finally { clearTimeout(to); }
+      const name = await writeToSaveDir([]), have = {}, h = (await getSaveDir()).handle;
+      for await (const [n, x] of h.entries()) if (x.kind === "file" && n.startsWith("bioteva-monitor_dia_")) have[n] = (await x.getFile()).lastModified;
+      targets.push({ label: "carpeta «" + name + "»", have, daily: true, write: (f) => writeToSaveDir([f]) });
+    } catch (e) { if (e.message !== "no hay carpeta elegida") errs.push(e.message); }
+    const call = async (opt) => {
+      const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 60000);
+      try { const r = await fetch(BACKUP_URL, Object.assign({ signal: ctl.signal }, opt)), j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || "HTTP " + r.status); return j; }
+      catch (e) { throw new Error(e.name === "AbortError" ? "el servicio local tardó demasiado" : /fetch/i.test(e.message) ? "no hay carpeta elegida ni servicio local (puerto 4479)" : e.message); } finally { clearTimeout(to); }
+    };
+    try {
+      const j = await call({}), have = {};
+      (j.files || []).forEach((f) => { have[f.name] = f.mtime; });
+      targets.push({ label: j.dir || "el computador", have, daily: !!j.daily, write: (f) => call({ method: "POST", headers: { "content-type": "application/json", "x-bioteva": "1" }, body: JSON.stringify({ files: [f.bytes ? { name: f.name, base64: u8ToB64(f.bytes) } : f] }) }) });
+      if (!j.daily) logProblem("guardado", "El servicio local es de una versión anterior y no guarda la copia por días: reinstala el paquete " + APP_VERSION + ".");
+    } catch (e) { if (!targets.length) errs.push(e.message); }
+    const live = () => targets.filter((t) => !t.dead);
+    const put = async (f, list) => { for (const t of list || live()) { try { await t.write(f); saved.push(f.name); } catch (e) { t.dead = true; errs.push(t.label + ": " + e.message); } } };
+    const total = await App.store.countReadings();
+    if (live().some((t) => t.daily)) {
+      for (const d of await daysWithData()) {
+        const name = "bioteva-monitor_dia_" + d.k + ".json.gz", need = live().filter((t) => t.daily && !(t.have[name] > d.to));
+        if (need.length) await put({ name, bytes: await gzip(JSON.stringify(await App.store.exportRange(d.from, d.to))) }, need);
+      }
+      const st = await App.store.exportSettings();
+      st.appVersion = APP_VERSION; st.reason = reason;
+      await put({ name: "bioteva-monitor_ajustes_" + stamp() + ".json", text: JSON.stringify(st) }, live().filter((t) => t.daily));
+    }
+    if (live().length) {
+      const base = "bioteva-monitor_" + stamp() + "_" + String(reason).replace(/[^\w-]/g, ""), from = now - 7 * DAY;
+      try { const y = L.dayKey(now - DAY); await put({ name: "bioteva-monitor_" + y + "_reporte.html", text: await buildDayReportHtml(y) }); } catch (e) { /* sin reporte */ }
+      try {
+        const rs = (await App.store.readingsRange(from, now)).sort((a, b) => a.ts - b.ts || (a.sensorId < b.sensorId ? -1 : 1)), es = (await App.store.eventsRange(from, now)).sort((a, b) => a.ts - b.ts);
+        await put({ name: base + ".xlsx", bytes: new Uint8Array(await buildWorkbook(rs, es, App.sensors, App.settings, from, now)) });
+      } catch (e) { /* sin Excel: quedan los datos por día */ }
+      await put({ name: "bioteva-monitor_" + stamp() + "_problemas.html", text: await buildProblemsHtml(7) });
+      try { await put({ name: "bioteva-monitor_" + stamp() + "_diagnostico.json", text: JSON.stringify(await buildDiagnostics()) }, live().filter((t) => t.daily)); } catch (e) { /* opcional */ }
+    }
+    const okT = live().filter((t) => t.daily);
+    if (!okT.length) {
+      const m = errs[0] || "el servicio local es de una versión anterior: reinstala el paquete " + APP_VERSION;
+      logProblem("guardado", "No se guardó la copia diaria: " + m);
+      throw new Error(m);
+    }
+    const info = { ts: now, reason, dir: okT[0].label, files: Array.from(new Set(saved)), readings: total };
+    await App.store.setKV("lastPcBackup", info);
+    App.backupError = null; App.backupDirOk = true;
+    return info;
   }
   /**
    * Reporte de un día en HTML autónomo: hallazgos en lenguaje claro, tarjetas con cifras, gráficas
@@ -6090,7 +6196,7 @@
     const cam = App.cam.streams[0], track = cam && cam.stream.getVideoTracks()[0];
     return { kind: "bioteva-diagnostico", version: APP_VERSION, generatedAt: now, generatedLocal: L.fmtDateTime(now), userAgent: navigator.userAgent, extension: !!App.isExtension, running: !!App.running,
       camera: { status: App.cam.status, error: App.cam.error, label: cam ? cam.label : null, settings: track && track.getSettings ? track.getSettings() : null, capabilities: track && track.getCapabilities ? Object.keys(track.getCapabilities()) : null, permission: await camPermission() },
-      settings: S, sensors, lifecycle: (App.lifecycle || []).slice(-120), problems: (App.problems || []).slice(-150), power, analysis, events7d: evCount, recentReadings: recent, learning: { stats: learnStats, net: !!Seg.digitNet(), samples: App.learn.samples.filter((x) => x.g).concat(App.learn.samples.filter((x) => !x.g).slice(-1500)) }, lcdSamples: App.lcdSamples };
+      settings: S, sensors, lifecycle: (App.lifecycle || []).slice(-120), memory: (App.memLog || []).slice(-72), problems: (App.problems || []).slice(-150), power, analysis, events7d: evCount, recentReadings: recent, learning: { stats: learnStats, net: !!Seg.digitNet(), samples: App.learn.samples.filter((x) => x.g).concat(App.learn.samples.filter((x) => !x.g).slice(-1500)) }, lcdSamples: App.lcdSamples };
   }
   async function diagnosticsText(d) {
     const lines = ["BioTeva Monitor " + d.version + " · diagnóstico " + d.generatedLocal, "Cámara: " + d.camera.status + (d.camera.error ? " (" + d.camera.error + ")" : "") + " · permiso " + d.camera.permission];
@@ -6210,7 +6316,8 @@
       let i = null;
       try { i = api ? await api("GET", "/api/weekly") : null; } catch (e) { return null; }
       if (!i || !i.enabled || !i.ready || i.sent || (await App.store.countReadings()) === 0) return null;
-      const r = await buildWeekly(i.due.from, i.due.to);
+      if (taskBlocked("informe")) return null;
+      const r = await heavyTask("informe", () => buildWeekly(i.due.from, i.due.to));
       // Sin lecturas puede ser otra ventana de la app con su propia base: se le da tiempo a la que sí tiene datos.
       if (!r.w.total && Date.now() - i.due.at < 6 * HOUR) return null;
       const s = await api("POST", "/api/weekly", Object.assign({ key: i.due.key }, r.mail));
@@ -6218,6 +6325,38 @@
       if (s.ok && !s.skipped) await saveWeekly(r);
       return s;
     } catch (e) { logProblem("informe", "No se pudo enviar el informe semanal: " + e.message); return { ok: false, error: e.message }; } finally { App.weeklyBusy = false; }
+  }
+  /** «Lo último que ha pasado»: valores de ahora, últimas 24 h y cierres recientes, en texto corto. */
+  async function recentText() {
+    const now = Date.now(), rs = (await App.store.readingsRange(now - DAY, now)).filter((r) => r.source !== "simulation").sort((a, b) => a.ts - b.ts);
+    const o = ["🟢 BioTeva Monitor " + APP_VERSION + " quedó instalado y funcionando.", "", "Lo último que ha pasado (24 horas):"];
+    for (const s of App.sensors.filter((x) => x.enabled)) {
+      const ck = L.controlKey(s), mine = rs.filter((r) => r.sensorId === s.id), ok = mine.filter((r) => r[ck] != null), d = L.describe(ok.map((r) => r[ck])), last = ok[ok.length - 1];
+      if (!mine.length) { const lr = await App.store.lastReading(s.id); o.push("• " + s.name + ": sin lecturas" + (lr ? " (la última fue " + L.fmtDateTime(lr.ts) + ")" : "") + "."); continue; }
+      if (!last) { o.push("• " + s.name + ": " + mine.length + " lecturas, ninguna confiable. Revisa la luz y la cámara."); continue; }
+      o.push("• " + s.name + ": " + fmt(last[ck]) + " °C" + (last.humidity != null ? " y " + fmt(last.humidity, 0) + " % de humedad" : "") + " (" + L.fmtDateTime(last.ts) + "). En 24 h: de " + fmt(d.min) + " a " + fmt(d.max) + " °C; " + Math.round((100 * ok.length) / mine.length) + " % de lecturas confiables.");
+    }
+    const lc = (App.lifecycle || []).filter((x) => x.kind !== "inicio" && x.ts > now - 3 * DAY).slice(-4);
+    if (lc.length) { o.push("", "Cierres y pausas de los últimos 3 días:"); lc.forEach((x) => o.push("• " + x.text)); }
+    o.push("", "Sigue el informe de los últimos 7 días: imagen, PDF y Excel.");
+    return decTxt(o.join("\n")).slice(0, 3900);
+  }
+  /** Al instalar una versión nueva: un solo envío por Telegram con lo último y los últimos 7 días. Si falta la clave, espera a que se escriba. */
+  async function installReport() {
+    if (App.weeklyBusy) return null;
+    const p = await App.store.getKV("installReport"), api = window.MonThermalUI && window.MonThermalUI.api;
+    if (!p || p.done || !api || taskBlocked("informe")) return null;
+    App.weeklyBusy = true;
+    try {
+      let i = null;
+      try { i = await api("GET", "/api/weekly"); } catch (e) { return null; }
+      if (!i || (i.channels || []).indexOf("telegram") < 0 || (await App.store.countReadings()) === 0) return null;
+      const r = await heavyTask("informe", () => buildWeekly(...last7()));
+      const s = await api("POST", "/api/weekly", Object.assign({ key: "instalacion-" + p.v, only: "telegram", intro: await recentText() }, r.mail));
+      if (s.ok) { await App.store.setKV("installReport", { v: p.v, done: Date.now() }); if (!s.skipped) toast("Se envió por Telegram el resumen y el informe de los últimos 7 días."); }
+      else if (!s.busy) logProblem("informe", "No se envió el informe de instalación: " + s.error);
+      return s;
+    } catch (e) { logProblem("informe", "No se pudo enviar el informe de instalación: " + e.message); return null; } finally { App.weeklyBusy = false; }
   }
   /** Deja copia del informe en la carpeta de reportes del computador. */
   async function saveWeekly(r) {
@@ -6231,7 +6370,7 @@
     try {
       const last = await App.store.getKV("lastPcBackup");
       if (!reason && last && L.dayKey(last.ts) === L.dayKey(Date.now())) return;
-      if ((await App.store.countReadings()) === 0) return;
+      if ((await App.store.countReadings()) === 0 || taskBlocked("copia")) return;
       await saveBackupToPc(reason || "diario");
     } catch (e) { App.backupError = e.message; }
     if (App.backupError) renderBanners();
@@ -6245,6 +6384,7 @@
     hist.push({ v: APP_VERSION, from: prev || null, ts: Date.now(), readings: n });
     await App.store.setKV("versionHistory", hist.slice(-50));
     await App.store.setKV("appVersion", APP_VERSION);
+    await App.store.setKV("installReport", { v: APP_VERSION, done: 0 });
     if (n > 0) {
       toast("BioTeva Monitor se actualizó a la versión " + APP_VERSION + (prev ? " (antes " + prev + ")" : "") + ". Tus " + n.toLocaleString("es-CO") + " lecturas siguen guardadas.");
       setTimeout(async () => { await autoBackupCheck("actualizacion-" + APP_VERSION); if (App.backupError) toast("No se pudo guardar la copia automática en el computador (" + App.backupError + "). Puedes descargarla en Ajustes → Datos y conexiones → Crear copia.", "warn"); }, 8000);
@@ -6458,6 +6598,7 @@
     if (v.readyState < 2 || !v.videoWidth) return { error: "La cámara aún no entrega imagen (" + entry.label + ")" };
     const c = fresh ? document.createElement("canvas") : entry.canvas;
     c.width = v.videoWidth; c.height = v.videoHeight;
+    if (fresh && App.cycleCanvases) App.cycleCanvases.push(c);
     const ctx = c.getContext("2d", { willReadFrequently: true });
     ctx.drawImage(v, 0, 0);
     // La conversión a gris (~40 ms en HD) solo se hace si alguien la necesita: las vistas previas solo dibujan.
@@ -6885,6 +7026,7 @@
   async function runCycle(reason) {
     if (App.busy) return;
     App.busy = true;
+    App.cycleCanvases = [];
     const now = Date.now(), S = App.settings, results = [];
     let cache = {};
     try {
@@ -6996,6 +7138,9 @@
     } finally {
       if (App.lightOn) { App.lightOn = false; window.MonThermalUI.readingLight(false); }
       App.busy = false;
+      // cada foto HD ocupa ~8 MB: se liberan ya, sin esperar a que Chrome las recoja
+      App.cycleCanvases.forEach((c) => { c.width = c.height = 0; });
+      App.cycleCanvases = null;
       const dur = Date.now() - now;
       App.cycleMs = dur;
       if (App.running) App.nextAt = Math.max(now + L.intervalAt(S, now) * 1000, Date.now() + Math.min(dur, 60000));
@@ -7010,10 +7155,32 @@
       }
       heartbeat(results, now);
       renderHeader();
-      if (["dashboard", "historico", "alertas", "graficas"].indexOf(App.view) >= 0) renderView();
+      memoryWatch();
+      // Con la ventana oculta (tapa cerrada, pantalla apagada) no se dibuja: se pone al día al volver.
+      if (document.hidden) App.viewStale = true;
+      else if (["dashboard", "historico", "alertas", "graficas"].indexOf(App.view) >= 0) renderView();
       else updateAlertCount();
     }
     return results;
+  }
+
+  /** Memoria usada por la app: un dato por hora para el diagnóstico; si se acerca al tope, se recarga antes de caerse. */
+  function memoryWatch() {
+    const m = performance.memory, now = Date.now();
+    if (!m || !m.jsHeapSizeLimit) return;
+    const mb = Math.round(m.usedJSHeapSize / 1048576), lim = Math.round(m.jsHeapSizeLimit / 1048576);
+    App.memPeak = Math.max(App.memPeak || 0, mb);
+    if (now - (App.memAt || 0) > HOUR) {
+      App.memAt = now;
+      App.memLog = (App.memLog || []).concat({ ts: now, mb, peak: App.memPeak, lim }).slice(-168);
+      App.memPeak = mb;
+      App.store.setKV("memLog", App.memLog).catch(() => {});
+    }
+    if (mb > lim * 0.7 && !App.backupRun && !App.weeklyBusy && now - Number(localStorage.getItem("bt-mem-reload") || 0) > 6 * HOUR) {
+      logProblem("memoria", "La app usaba " + mb + " MB de " + lim + " MB: se recargó sola para no cerrarse. Las lecturas siguen guardadas.");
+      try { localStorage.setItem("bt-mem-reload", String(now)); } catch (e) { return; }
+      App.store.setKV("problems", App.problems).then(() => location.reload());
+    }
   }
 
   /** Sonido de alerta (Web Audio): 3 pitidos. Chrome lo permite tras haber tocado la app una vez. */
@@ -7089,6 +7256,14 @@
     try { prev = JSON.parse(localStorage.getItem("bt-session") || "null"); } catch (e) { prev = null; }
     const now = Date.now();
     App.lifecycle = (await App.store.getKV("lifecycle")) || [];
+    const task = taskGet("bt-task");
+    taskSet("bt-task", null);
+    if (task && prev && !prev.closed) {
+      const f = taskGet("bt-task-fail"), what = task.name === "informe" ? "el informe semanal" : "la copia de las lecturas";
+      taskSet("bt-task-fail", { name: task.name, n: f && f.name === task.name ? f.n + 1 : 1, ts: now });
+      logProblem("memoria", "La app se cerró mientras preparaba " + what + " (probable falta de memoria). Si pasa dos veces, esa tarea espera 12 horas; la lectura sigue.");
+    }
+    App.memLog = (await App.store.getKV("memLog")) || [];
     if (prev && !prev.closed && prev.alive) {
       App.lifecycle.push({ ts: prev.alive, until: now, kind: "cierre inesperado", text: "La app se cerró sin aviso a las " + L.fmtDateTime(prev.alive) + " (se reabrió " + L.fmtDateTime(now) + "): apagado, corte de energía, suspensión larga, cierre forzado de Chrome o fallo." });
       logProblem("cierre", "Cierre inesperado de la app entre " + L.fmtDateTime(prev.alive) + " y " + L.fmtDateTime(now));
@@ -7276,10 +7451,11 @@
       const fh = await d.handle.getFileHandle(f.name, { create: true });
       const w = await fh.createWritable();
       if (f.text != null) await w.write(f.text);
+      else if (f.bytes) await w.write(f.bytes);
       else { const bin = atob(f.base64), u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i); await w.write(u8); }
       await w.close();
     }
-    const keep = { json: 7, xlsx: 30, html: 60 }, names = [];
+    const keep = { json: 14, xlsx: 30, html: 60 }, names = [];
     for await (const [name, h] of d.handle.entries()) if (h.kind === "file" && name.startsWith("bioteva-monitor_")) names.push(name);
     for (const ext of Object.keys(keep)) names.filter((n) => n.endsWith("." + ext)).sort().reverse().slice(keep[ext]).forEach((n) => d.handle.removeEntry(n).catch(() => {}));
     return d.handle.name;
@@ -7513,15 +7689,18 @@
 
     // Comportamiento por HORA DEL DÍA (promedio de los últimos 7 días, solo lecturas reales): sirve para
     // ver a qué horas sube o baja cada valor y decidir horarios de lámparas o ventilación.
-    const wk = (await App.store.readingsRange(now - 7 * DAY, now)).filter((r) => r.source !== "simulation");
-    const prof = (sid) => {
-      const acc = Array.from({ length: 24 }, () => ({ tempIn: [0, 0], tempOut: [0, 0], humidity: [0, 0], n: 0 }));
-      wk.forEach((r) => { if (r.sensorId !== sid) return; const a = acc[new Date(r.ts).getHours()]; let any = false; ["tempIn", "tempOut", "humidity"].forEach((k) => { if (r[k] != null && isFinite(r[k])) { a[k][0] += r[k]; a[k][1]++; any = true; } }); if (any) a.n++; });
-      return acc.map((a, h) => ({ h, n: a.n, tempIn: a.tempIn[1] ? a.tempIn[0] / a.tempIn[1] : null, tempOut: a.tempOut[1] ? a.tempOut[0] / a.tempOut[1] : null, humidity: a.humidity[1] ? a.humidity[0] / a.humidity[1] : null }));
-    };
-    let oldest = now;
-    wk.forEach((r) => { if (r.ts < oldest) oldest = r.ts; });
-    const days = wk.length ? Math.max(1, Math.round((now - oldest) / DAY)) : 0;
+    // Los días cerrados se suman una sola vez: antes se leía la semana entera en cada lectura.
+    App.hourCache = App.hourCache || {};
+    const wkDays = [], cacheKeep = {};
+    for (let i = 6; i >= 1; i--) {
+      const d = new Date(now), k = L.dayKey(new Date(d.getFullYear(), d.getMonth(), d.getDate() - i).getTime()), b = L.dayBounds(k);
+      if (!App.hourCache[k]) { const rs = await App.store.readingsRange(b.from, b.to), o = {}; App.sensors.forEach((s) => { o[s.id] = L.hourSums(rs, s.id); }); App.hourCache[k] = o; }
+      cacheKeep[k] = App.hourCache[k]; wkDays.push(App.hourCache[k]);
+    }
+    App.hourCache = cacheKeep;
+    { const o = {}; App.sensors.forEach((s) => { o[s.id] = L.hourSums(today, s.id); }); wkDays.push(o); }
+    const days = wkDays.filter((o) => Object.keys(o).some((id) => o[id].some((a) => a.n))).length;
+    const prof = (sid) => L.hourMeans(wkDays.filter((o) => o[sid]).map((o) => o[sid]));
     const profHtml = '<div class="panel home-charts"><header><h2>Cómo se comporta en el día · promedio por hora</h2><div class="spacer"></div><span class="muted-text">' + (days ? "últimos " + Math.min(7, days) + " día" + (days > 1 ? "s" : "") + " · solo lecturas reales" : "") + '</span></header><div class="panel-body home-charts-grid">' +
       App.sensors.filter((s) => s.enabled).map((s) => {
         const p = prof(s.id);
@@ -9071,7 +9250,7 @@
       if ($("#alTok").value.trim()) body.telegram.token = $("#alTok").value.trim();
       await api("PUT", "/api/alerts", body);
     };
-    $("#alSave").addEventListener("click", async () => { try { await save(); msg("Guardado.", "good"); setTimeout(renderAlertsPanel, 800); setTimeout(() => weeklyCheck(), 5000); } catch (e) { msg(e.message, "crit"); } });
+    $("#alSave").addEventListener("click", async () => { try { await save(); msg("Guardado.", "good"); setTimeout(renderAlertsPanel, 800); setTimeout(() => installReport().then(() => weeklyCheck()), 5000); } catch (e) { msg(e.message, "crit"); } });
     if (wk) {
       const wm = (t, cls) => { const m = $("#wkMsg"); if (m) { m.textContent = t; m.className = "msg " + (cls || ""); } };
       const work = async (btn, fn) => { btn.disabled = true; wm("Preparando el informe…"); try { await fn(); } catch (e) { wm(e.message, "crit"); } finally { btn.disabled = false; } };
@@ -9183,7 +9362,7 @@
     host.innerHTML =
       '<div class="page-head"><h1>Datos y conexiones</h1></div>' +
       '<div class="panel"><header><h2>Tus lecturas están protegidas</h2><div class="spacer"></div><span class="chip ok">Versión ' + APP_VERSION + '</span></header><div class="panel-body">' +
-        '<p class="hint">Actualizar la app <b>no borra</b> lecturas ni muestras: viven en este computador (navegador) y además se copian solas, una vez al día y en cada actualización, a la carpeta <b>Documentos › BioTeva-Monitor-Respaldos</b> (copia completa .json para restaurar + Excel de 30 días para revisar). Se guardan las últimas 30 copias.</p>' +
+        '<p class="hint">Actualizar la app <b>no borra</b> lecturas ni muestras: viven en este computador (navegador) y además se copian solas, una vez al día y en cada actualización, a la carpeta <b>Documentos › BioTeva-Monitor-Respaldos</b> : un archivo comprimido por día («dia»), tus ajustes y un Excel de los últimos 7 días. Para restaurar, elige juntos el archivo de ajustes y los de los días.</p>' +
         '<div class="conn-row"><div><b>Copia en el computador</b><span class="muted-text">' +
           (lastPc ? "Última: " + esc(fmtWhen(lastPc.ts)) + " · " + esc(String(lastPc.readings)) + " lecturas" + (lastPc.dir ? " · " + esc(lastPc.dir) : "") : "Aún no hay copias en el computador.") +
           (App.backupError ? ' · <span class="crit-text">Último intento falló: ' + esc(App.backupError) + ".</span>" : "") + "</span></div>" +
@@ -9208,7 +9387,7 @@
         '<div class="conn-row"><div><b>Resumen para el panel de seguimiento</b><span class="muted-text">Últimas 24 h: valores, promedios por hora y alertas (sin imágenes). Súbelo en el panel → <b>Monitoreo</b>. Nada se envía solo: tú decides cuándo.</span></div>' +
           '<button class="btn" type="button" id="dSumCopy">Copiar</button><button class="btn primary" type="button" id="dSumDl">Descargar</button></div>' +
         '<div class="conn-row"><div><b>Copia de respaldo</b><span class="muted-text">' + nRead + " lecturas · " + nSnap + " imágenes guardadas en este navegador. Úsala para pasar los datos a otro computador.</span></div>" +
-          '<button class="btn" type="button" id="dBkExport">Crear copia</button><label class="btn">Restaurar<input type="file" id="dBkImport" accept="application/json,.json" hidden></label></div>' +
+          '<button class="btn" type="button" id="dBkExport">Crear copia</button><label class="btn">Restaurar<input type="file" id="dBkImport" accept="application/json,.json,.gz" multiple hidden></label></div>' +
         '<div class="conn-row"><div><b>Control de lámparas</b><span class="muted-text">' + (thOn ? "Conectado en este computador." : th && th.online === false ? "No conectado: el servicio local de las lámparas no responde." : "Comprobando…") + "</span></div>" +
           '<span class="chip ' + (thOn ? "ok" : "off") + '">' + ico(thOn ? "ok" : "off", 16) + (thOn ? "Conectado" : "Sin conexión") + '</span><a class="btn ghost" href="#termico" data-go="termico">Abrir lámparas</a></div>' +
       "</div></div>" +
@@ -9251,14 +9430,13 @@
       renderDatos();
     });
     $("#dBkExport").addEventListener("click", async () => {
-      const data = await App.store.exportBackup();
-      download(new Blob([JSON.stringify(data)], { type: "application/json" }), "bioteva-monitor-respaldo_" + stamp() + ".json");
+      try { download(await heavyTask("copia", fullBackupBlob), "bioteva-monitor-respaldo_" + stamp() + ".json.gz"); } catch (e) { toast("No se pudo crear la copia: " + e.message, "crit"); }
     });
     $("#dBkImport").addEventListener("change", async (e) => {
-      const f = e.target.files && e.target.files[0];
-      if (!f) return;
+      const f = e.target.files;
+      if (!f || !f.length) return;
       try {
-        const res = await App.store.importBackup(JSON.parse(await f.text()));
+        const res = await restoreFiles(f);
         await loadConfig();
         toast("Copia restaurada: " + res.readings + " lecturas, " + res.events + " eventos.");
         renderDatos();
@@ -9423,7 +9601,7 @@
       '<div class="panel"><header><h2>Datos y respaldo</h2></header><div class="panel-body col">' +
         "<p>" + counts[0] + " lecturas guardadas · " + counts[1] + " snapshots" + (quota ? " · " + esc(quota) : "") + (persisted === true ? " · almacenamiento persistente ✓" : persisted === false ? " · el navegador podría liberar espacio si el disco se llena" : "") + "</p>" +
         '<p class="hint">Los datos viven en este navegador (IndexedDB) y funcionan sin internet. Cada forma de abrir la app (página local, app instalada o extensión) guarda su propia base: usa el respaldo para moverlos.</p>' +
-        '<div class="row-actions"><button class="btn" id="bkExport" type="button">⤓ Descargar respaldo (JSON)</button><label class="btn">⤒ Restaurar respaldo<input type="file" id="bkImport" accept="application/json,.json" hidden></label></div>' +
+        '<div class="row-actions"><button class="btn" id="bkExport" type="button">⤓ Descargar respaldo</button><label class="btn">⤒ Restaurar respaldo<input type="file" id="bkImport" accept="application/json,.json,.gz" multiple hidden></label></div>' +
       "</div></div>" +
 
       '<div class="panel"><header><h2>Instalación</h2></header><div class="panel-body col install">' + installHelp() + "</div></div>";
@@ -9463,20 +9641,19 @@
     $("#simDel").addEventListener("click", async () => {
       if (!confirm("¿Borrar TODAS las lecturas y eventos marcados como simulación? Los datos reales no se tocan.")) return;
       const n = await App.store.deleteSimulated();
-      App.latest = {};
+      App.latest = {}; App.hourCache = {};
       toast("Eliminados: " + n.readings + " lecturas y " + n.events + " eventos simulados.");
       renderSettings();
       renderBanners();
     });
     $("#bkExport").addEventListener("click", async () => {
-      const data = await App.store.exportBackup();
-      download(new Blob([JSON.stringify(data)], { type: "application/json" }), "bioteva-monitor-respaldo_" + stamp() + ".json");
+      try { download(await heavyTask("copia", fullBackupBlob), "bioteva-monitor-respaldo_" + stamp() + ".json.gz"); } catch (e) { toast("No se pudo crear la copia: " + e.message, "crit"); }
     });
     $("#bkImport").addEventListener("change", async (e) => {
-      const f = e.target.files && e.target.files[0];
-      if (!f) return;
+      const f = e.target.files;
+      if (!f || !f.length) return;
       try {
-        const res = await App.store.importBackup(JSON.parse(await f.text()));
+        const res = await restoreFiles(f);
         await loadConfig();
         toast("Respaldo restaurado: " + res.readings + " lecturas, " + res.events + " eventos.");
         renderSettings();
@@ -9621,8 +9798,8 @@
     setInterval(() => autoBackupCheck(), 30 * 60000);
     setTimeout(() => summaryCheck(), 90000);
     setInterval(() => summaryCheck(), 30 * 60000);
-    setTimeout(() => weeklyCheck(), 150000);
-    setInterval(() => weeklyCheck(), 30 * 60000);
+    setTimeout(() => installReport().then(() => weeklyCheck()), 150000);
+    setInterval(() => installReport().then(() => weeklyCheck()), 30 * 60000);
 
     $$("#tabs .tab, #bottomNav button, #sideNav button").forEach((t) => t.addEventListener("click", () => showView(t.dataset.view)));
     $$("[data-nav]").forEach((a) => a.addEventListener("click", (ev) => { ev.preventDefault(); showView(a.dataset.nav); }));
@@ -9642,8 +9819,10 @@
     bindGo($('section[data-view="plan"]'));
     window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); App.installPrompt = e; $("#installBtn").hidden = false; });
     window.addEventListener("appinstalled", () => { $("#installBtn").hidden = true; toast("BioTeva Monitor quedó instalado en este computador."); });
-    document.addEventListener("visibilitychange", async () => {
-      /* la pantalla puede apagarse: sin wake lock de pantalla */
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden || !App.viewStale) return;
+      App.viewStale = false;
+      if (["dashboard", "historico", "alertas", "graficas"].indexOf(App.view) >= 0) renderView(); else updateAlertCount();
     });
     let rz;
     window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => { if (App.view === "graficas") renderCharts(); }, 250); });

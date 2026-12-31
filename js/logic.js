@@ -452,6 +452,26 @@
    *  capture: { captureStatus: "ok"|"camera_error", fields: { key: { text, confidence } }, contrast,
    *             imageChangeScore, referenceDiffScore, cameraLabel, error }
    */
+  /** Sumas por hora del día de un sensor: permite promediar varios días sin tener todas las lecturas en memoria. */
+  function hourSums(rows, sensorId) {
+    var acc = Array.from({ length: 24 }, function () { return { tempIn: [0, 0], tempOut: [0, 0], humidity: [0, 0], n: 0 }; });
+    rows.forEach(function (r) {
+      if (r.sensorId !== sensorId || r.source === "simulation") return;
+      var a = acc[new Date(r.ts).getHours()], any = false;
+      ["tempIn", "tempOut", "humidity"].forEach(function (k) { if (r[k] != null && isFinite(r[k])) { a[k][0] += r[k]; a[k][1]++; any = true; } });
+      if (any) a.n++;
+    });
+    return acc;
+  }
+  function hourMeans(list) {
+    return Array.from({ length: 24 }, function (_, h) {
+      var out = { h: h, n: 0 };
+      ["tempIn", "tempOut", "humidity"].forEach(function (k) { var s = 0, c = 0; list.forEach(function (a) { s += a[h][k][0]; c += a[h][k][1]; }); out[k] = c ? s / c : null; });
+      list.forEach(function (a) { out.n += a[h].n; });
+      return out;
+    });
+  }
+
   function processCycle(ctx) {
     var S = ctx.settings, sensor = ctx.sensor, cap = ctx.capture || {}, now = ctx.now, history = ctx.history || [];
     var cal = sensor.calibration, name = sensor.name, intervalMs = maxIntervalSec(S) * 1000;
@@ -1489,7 +1509,7 @@
     isReliable: isReliable,
     validateField: validateField,
     rangeOf: rangeOf,
-    processCycle: processCycle,
+    processCycle: processCycle, hourSums: hourSums, hourMeans: hourMeans,
     currentStatus: currentStatus,
     describe: describe,
     dailySummary: dailySummary,
